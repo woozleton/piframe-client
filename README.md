@@ -91,7 +91,7 @@ Single-video note:
 New list led by what's on screen:
 
 - a `video_playlist` (or `play`) whose first item is the video on screen keeps it playing where it is (no reload, no seek; a paused one stays paused) and goes on through the new list from there; the manager's prune after a delete or archive sends exactly that
-- a free-running `slideshow` (no `sync`) whose first item is the picture on screen keeps it and its remaining time, if the interval is the same and the slideshow is running (a paused one restarts as before)
+- a free-running `slideshow` (no `sync`) whose first item is the picture on screen keeps it and its remaining time, if the interval is the same and the slideshow is running (a paused one restarts as before); a looping slide video (`video_mode: "loop"`) is kept the same way, and a video playing to its end keeps playing where it is, if the `video_mode` is the same (see [Videos in a slideshow](#videos-in-a-slideshow))
 - a list led by anything else starts from its first item, as before; clock-synced rows and murals keep their own paths
 
 Audio companion note:
@@ -184,11 +184,13 @@ How a video takes its turn is the optional `video_mode`:
   it), then the list moves on. Never clock-synced: a `sync` sent with it
   is dropped (logged as `slideshow_sync_ignored`) and the list free-runs
 - absent, or any other value: as before (a free-running slideshow plays a
-  video to its end, like `"once"`)
+  video to its end, like `"once"`); another value is logged as
+  `slideshow_video_mode_ignored`
 
-A change of `video_mode` for the same list is applied; an unchanged
-re-send still swaps in place. The frame lists `slide_video` in `features`
-when it can do this; the manager sends videos in a slideshow only then.
+A change of `video_mode` for the same list starts it afresh (a synced one
+on its clock slot); an unchanged re-send still swaps in place. The frame
+lists `slide_video` in `features` when it can do this; the manager sends
+videos in a slideshow only then.
 
 ### Moving pictures
 
@@ -224,12 +226,17 @@ played; off, the next in order after the last one played (remembered for
 that file while the page lives, so the next turn carries on). How often
 is `gap`:
 
-- seconds: with `random` off, every wait is exactly `gap`; on, the first
-  wait is between 0.3 and 1 times `gap` (at least 3 s), each later one
-  between 0.5 and 1.5 times
+- seconds (3 to 3600): with `random` off, every wait is exactly `gap`;
+  on, the first wait is between 0.3 and 1 times `gap` (at least 3 s),
+  each later one between 0.5 and 1.5 times
 - `0` (Always): it plays 1 s after it shows, then 0.5 s after each stop
 - `"turn"` (Once a turn): one play each time it is shown, between 3 s in
-  and the turn's end less the segment less 3 s (`random` off: the middle)
+  and the turn's end less the segment less 3 s (`random` off: the middle;
+  no play when that range is empty)
+
+A synced picture's turn runs on through the slots after it that hold the
+same picture; a picture nothing moves on (a one-picture list) has no end
+to its turn, and `"turn"` counts `interval` as its length.
 
 The first wait runs from the moment it shows, the rest from the end of the
 previous play, and only while not paused. A play starts only with its
@@ -237,22 +244,27 @@ segment's length plus 3 s of the turn left. Pause freezes a play and the
 waits; next / previous, a lap row and a list that carries on with it treat
 it as a picture: the same picture staying on screen keeps its file and its
 timers, a new `gap`, `random`, `shuffle` or `sound` applies from the next
-wait or play, and a new `clip` or `segments` (a clip added or removed)
-loads at rest, never in a play, under the old element until it is painted.
+wait or play, a new `clip` (a clip added or removed makes a new file)
+loads at rest, never in a play, under the old element until it is painted
+(not painted within 7 s: the old file stays), and new `segments` for the
+same file apply from the next play.
 The file is muted at rest. With `sound` on, a play is heard as any video on
 the frame would be (the frame's mute and volume, the music's
 `mute_visual`), and is muted again when it pauses; if Chromium refuses the
 sound, it plays muted (logged once as `moving_picture_sound_refused`). A
 file that fails or shows no frame within 1.5 s gives that showing the
-plain still, with nothing on screen.
+plain still, with nothing on screen; one that fails after it showed stays
+on the frame it has, with no more plays that showing. The file is fitted
+like a picture (`contain`), whatever the video fill mode.
 
 A missing or bad `gap` counts as 60, `random` and `shuffle` as on, `sound`
 as off. Unusable segments are left out (`0 <= start < stop`); a value with
 none, or with no file, is dropped and the picture is an ordinary still, as
-are keys not in `images`. A new pairing, file or setting for the same list
-is applied; an unchanged re-send still swaps in place. The frame lists
-`moving_picture` in `features` when it can do this; the manager sends
-`moving` only then.
+are keys not in `images` (logged as `slideshow_moving_ignored`, as is a
+`moving` that is not an object). A new pairing, file or setting for the
+same list is applied; an unchanged re-send still swaps in place. The frame
+lists `moving_picture` in `features` when it can do this; the manager
+sends `moving` only then.
 
 ## Mural / Clock-Synced Video
 
