@@ -662,6 +662,11 @@ def render_browser_html(
     // missing never loads one, so its banner simply stays up.
     const ITEM_BANNER_MESSAGES = new Set([
       "Media file missing", "NAS unavailable", "Content unavailable", "Website unavailable",
+      // A looping slideshow video that fails says so here, quietly, like a
+      // picture (see failVideo).
+      "This video format isn't supported on this display",
+      "This video can't be decoded on this display",
+      "This video can't be played on this display",
     ]);
     function clearItemBanner() {{
       if (bannerEl.classList.contains("visible") && ITEM_BANNER_MESSAGES.has(bannerEl.textContent)) {{
@@ -977,15 +982,30 @@ def render_browser_html(
         state.items.length === 1;
     }}
 
+    // A slideshow whose videos are moving pictures (video_mode "loop"):
+    // each is muted, loops, and holds its slot for exactly a picture's
+    // time (the clock slot, or the interval when free-running). Ending or
+    // failing never moves the list. "once" and no video_mode play a video
+    // to its end as before.
+    function loopVideoMode(state) {{
+      return !!state && state.mode === "playlist" && state.video_mode === "loop";
+    }}
+
+    // The video_mode two states carry, with absent and null the same.
+    function sameVideoMode(a, b) {{
+      return ((a && a.video_mode) || null) === ((b && b.video_mode) || null);
+    }}
+
     function prepareStage(stage, item, state, perItemSeconds) {{
       if (stage.resetHandle) {{
         window.clearTimeout(stage.resetHandle);
         stage.resetHandle = null;
       }}
       resetStage(stage);
-      // Set only in the image branch below - the promise renderItem()
-      // waits on before activating this stage. undefined for
-      // video/html, which keep activating synchronously.
+      // Set only in the image branch and for a looping slideshow video
+      // below - the promise renderItem() waits on before activating this
+      // stage. undefined for other video and html, which keep activating
+      // synchronously.
       let readyPromise;
       if (item.kind === "html") {{
         stage.html.style.display = "block";
@@ -1011,14 +1031,34 @@ def render_browser_html(
         // "force-mute" on top of the user's state.muted toggle so
         // the override path doesn't have to re-fire after every
         // video transition.
-        const forceMute = !!state.video_mute_override;
-        const userMuted = !!state.muted;
+        // A looping slideshow video is a moving picture: always silent,
+        // whatever the frame's mute or volume (applyLiveAudioState and
+        // stagePlay keep it so).
+        const loopSlide = loopVideoMode(state);
+        const forceMute = !!state.video_mute_override || loopSlide;
+        const userMuted = !!state.muted || loopSlide;
         stage.video.dataset.desiredMuted = userMuted.toString();
-        stage.video.dataset.desiredVolume = Math.max(0, Math.min(1, (state.volume || 0) / 100)).toString();
+        stage.video.dataset.desiredVolume = loopSlide ? "0" : Math.max(0, Math.min(1, (state.volume || 0) / 100)).toString();
         stage.video.muted = userMuted || forceMute;
         stage.video.volume = forceMute ? 0 : Math.max(0, Math.min(1, (state.volume || 0) / 100));
-        stage.video.loop = state.mode === "single" ? !!state.loop : isSingleRepeatingVideoList(state);
+        stage.video.loop = loopSlide || (state.mode === "single" ? !!state.loop : isSingleRepeatingVideoList(state));
         stage.video.preload = "auto";
+        // A looping slideshow video waits for its first frame before its
+        // stage activates (as a picture waits for its decode), so the
+        // cross-fade never reveals black; settled by loadeddata, by a
+        // failure, or after DECODE_WAIT_MS.
+        let firstFrameReady = null;
+        if (loopSlide) {{
+          readyPromise = new Promise((resolve) => {{
+            let settled = false;
+            firstFrameReady = () => {{
+              if (settled) return;
+              settled = true;
+              resolve();
+            }};
+            window.setTimeout(firstFrameReady, DECODE_WAIT_MS);
+          }});
+        }}
         const failVideo = (reason) => {{
           if (stage.errorTimer) {{
             // already failing — don't double-trigger
@@ -1033,6 +1073,14 @@ def render_browser_html(
             stage.progressWatchdog = null;
           }}
           stage.video.pause();
+          if (loopVideoMode(stage.playState)) {{
+            // A moving picture that fails is a failed picture: a quiet
+            // banner, and its slot keeps its time (the clock or the
+            // interval moves on, never this). No sticky error, no skip.
+            showBanner(reason, "error");
+            if (firstFrameReady) firstFrameReady();
+            return;
+          }}
           if (item && item.src) {{
             failedSrcs.add(item.src);
             failedSrcReasons.set(item.src, reason);
@@ -1066,6 +1114,7 @@ def render_browser_html(
             stage.firstFrameWatchdog = null;
           }}
           stage.video.classList.add("ready");
+          if (firstFrameReady) firstFrameReady();
           if (state.mode !== "idle" && osdEl.classList.contains("error")) {{
             hideOsd();
           }}
@@ -1078,6 +1127,11 @@ def render_browser_html(
           // give up (~3s).
           let lastSampledTime = stage.video.currentTime;
           let stalledChecks = 0;
+          // One watchdog per stage, even when a replaced element
+          // (recreateMutedVideo) loads its first frame again.
+          if (stage.progressWatchdog) {{
+            window.clearInterval(stage.progressWatchdog);
+          }}
           stage.progressWatchdog = window.setInterval(() => {{
             const v = stage.video;
             if (v.paused || v.ended) {{
@@ -1108,7 +1162,9 @@ def render_browser_html(
             showIdle(playState.idle_item);
             return;
           }}
-          if (isSingleRepeatingVideoList(playState)) {{
+          if (isSingleRepeatingVideoList(playState) || loopVideoMode(playState)) {{
+            // A looping slideshow video never moves the list by ending:
+            // the clock or the interval does.
             return;
           }}
           advancePlaylist(1);
@@ -1799,7 +1855,12 @@ def render_browser_html(
         if (active) resize();
       }});
 
-      return {{ start, stop, applyChoice, setPaused: setAnalyserPaused }};
+      // recreateMutedVideo replaced the element it follows: follow the new one.
+      function swapVideo(oldEl, newEl) {{
+        if (videoEl === oldEl) videoEl = newEl;
+      }}
+
+      return {{ start, stop, applyChoice, setPaused: setAnalyserPaused, swapVideo }};
     }})();
 
     function renderItem(item, state, perItemSeconds) {{
@@ -1813,9 +1874,10 @@ def render_browser_html(
       lastPaintedSrc = item.src || null;
       const targetStage = getInactiveStage();
       // prepareStage() activates video/html synchronously (it returns
-      // undefined for those kinds); for an image it returns a promise
-      // that settles once the image has decoded (or timed out), so the
-      // activation below runs asynchronously in that case only.
+      // undefined for those kinds); for an image, or a looping slideshow
+      // video, it returns a promise that settles once the image has
+      // decoded or the video's first frame is in (or timed out), so the
+      // activation below runs asynchronously in those cases only.
       const readyPromise = prepareStage(targetStage, item, state, perItemSeconds);
       const activate = () => {{
         if (token !== renderToken) {{
@@ -1839,7 +1901,21 @@ def render_browser_html(
           previousStage.resetHandle = null;
           resetStage(previousStage);
         }}, {reset_delay_ms});
-        if (item.kind === "video") {{
+        if (item.kind === "video" && loopVideoMode(state)) {{
+          // A moving picture: timed like a picture. Clock-synced, the
+          // boundary timer flips it (a peek while paused stays paused);
+          // free-running, the interval advances it.
+          if (syncActive() && syncPaused) {{
+            window.clearInterval(intervalHandle);
+            intervalHandle = null;
+          }} else {{
+            stagePlay(targetStage.video);
+          }}
+          if (!syncActive()) {{
+            scheduleImageAdvance(perItemSeconds);
+          }}
+          preloadAhead();
+        }} else if (item.kind === "video") {{
           stagePlay(targetStage.video);
         }} else if (item.kind === "html") {{
           // HTML idles are static iframes - no interval, no preload.
@@ -1880,13 +1956,31 @@ def render_browser_html(
       video.muted = video.dataset.desiredMuted === "true";
       video.volume = Number.parseFloat(video.dataset.desiredVolume || "0.75");
       video.play().catch(() => {{}});
+      noteSound(video);
     }}
+
+    // Marks an element that has played with its sound on: from then on it
+    // holds an OS audio sink (see recreateMutedVideo), whatever it plays
+    // next. A stage's element is reused across items, so the mark stays
+    // with the element until it is replaced; a fresh element has none.
+    function noteSound(video) {{
+      if (video && !video.muted && !video.paused) {{
+        video.dataset.soundOpened = "true";
+      }}
+    }}
+
+    // The handlers prepareStage() set on a stage's <video>. They read the
+    // element through stage.video, so moving them to a replacement keeps
+    // the item's end, failure and watchdog paths on the element on screen.
+    const VIDEO_HANDLERS = ["onloadedmetadata", "onloadeddata", "onended", "onerror"];
 
     /* When mid-stream OVR-on is requested, swap the <video> element
        for a freshly-created one that's muted from creation. Replacing
        the element is what actually frees Chromium's OS audio sink -
        removeAttribute('src') + load() leaves the sink attached to
-       the existing element. */
+       the existing element. The new element takes over the old one's
+       handlers, so it ends, fails and is watched exactly as the old one
+       would have been. */
     function recreateMutedVideo(stage) {{
       const old = stage.video;
       if (!old) return;
@@ -1907,6 +2001,33 @@ def render_browser_html(
       fresh.style.cssText = old.style.cssText;
       fresh.dataset.desiredMuted = "true";
       fresh.dataset.desiredVolume = "0";
+      // The item's handlers move to the new element; the old one, being
+      // emptied below, must fire none of them.
+      for (const name of VIDEO_HANDLERS) {{
+        fresh[name] = old[name] || null;
+        old[name] = null;
+      }}
+      // The new element reloads: its loadeddata starts a fresh progress
+      // watchdog, and a reload must not read as a stall meanwhile. A
+      // pending first-frame watchdog already reads stage.video.
+      if (stage.progressWatchdog) {{
+        window.clearInterval(stage.progressWatchdog);
+        stage.progressWatchdog = null;
+      }}
+      // And, as for any video, a reload that never shows a frame fails
+      // over after 7 s (the item's own onerror path; loadeddata clears it).
+      if (stage.firstFrameWatchdog) {{
+        window.clearTimeout(stage.firstFrameWatchdog);
+        stage.firstFrameWatchdog = null;
+      }}
+      if (src && fresh.onerror) {{
+        stage.firstFrameWatchdog = window.setTimeout(() => {{
+          stage.firstFrameWatchdog = null;
+          if (stage.video === fresh && fresh.readyState < 2 && fresh.onerror) {{
+            fresh.onerror();
+          }}
+        }}, 7000);
+      }}
       // Drop the old element first so its audio sink is fully
       // released before the new element opens its own muted output.
       try {{ old.pause(); }} catch (_) {{}}
@@ -1914,6 +2035,7 @@ def render_browser_html(
       try {{ old.load(); }} catch (_) {{}}
       old.parentNode.replaceChild(fresh, old);
       stage.video = fresh;
+      try {{ audioVis.swapVideo(old, fresh); }} catch (_) {{}}
       if (src) {{
         // Defer the src + play() so the replaceChild lands first.
         setTimeout(() => {{
@@ -1937,10 +2059,14 @@ def render_browser_html(
       // process, mixed by PulseAudio/PipeWire at the OS level. The
       // <video> element only needs to be muted when forceMute is on.
       for (const stage of stages) {{
-        stage.video.dataset.desiredMuted = userMuted.toString();
-        stage.video.dataset.desiredVolume = userVol.toString();
-        stage.video.muted = userMuted || forceMute;
-        stage.video.volume = forceMute ? 0 : userVol;
+        // A looping slideshow video stays silent whatever the frame's
+        // mute or volume.
+        const silent = loopVideoMode(stage.playState);
+        stage.video.dataset.desiredMuted = (userMuted || silent).toString();
+        stage.video.dataset.desiredVolume = silent ? "0" : userVol.toString();
+        stage.video.muted = userMuted || forceMute || silent;
+        stage.video.volume = forceMute || silent ? 0 : userVol;
+        noteSound(stage.video);
       }}
       // Mid-stream OVR-on: setting muted=true (or even reloading the
       // source) doesn't fully tear down Chromium's audio output - the
@@ -1954,6 +2080,11 @@ def render_browser_html(
       if (forceMuteJustEnabledMidStream) {{
         for (const stage of stages) {{
           if (!stage.video || stage.video.style.display !== "block") continue;
+          // A looping slideshow video has been muted since it was
+          // prepared: if its element never played with sound (it is reused
+          // across items, so an earlier item may have), there is no sink
+          // to free, and a swap would only flash.
+          if (loopVideoMode(stage.playState) && stage.video.dataset.soundOpened !== "true") continue;
           recreateMutedVideo(stage);
         }}
       }}
@@ -2026,6 +2157,10 @@ def render_browser_html(
       if (prevState.sync || state.sync || prevState.mode === "idle" || state.mode === "idle") {{
         return false;
       }}
+      // A new video_mode is a new way to play the list: start it afresh.
+      if (!sameVideoMode(prevState, state)) {{
+        return false;
+      }}
       const onScreen = prevState.items[activeIndex];
       const first = state.items[0];
       if (!onScreen || !first || !first.src || onScreen.src !== first.src || onScreen.kind !== first.kind) {{
@@ -2037,6 +2172,11 @@ def render_browser_html(
       const stage = getActiveStage();
       if (first.kind === "video") {{
         if (stage.video.style.display !== "block" || stage.errorTimer || !stage.playState) {{
+          return false;
+        }}
+        // A looping slideshow video is timed like a picture: only a
+        // running timer has remaining time to keep.
+        if (loopVideoMode(state) && (!intervalHandle || Number(prevState.interval) !== Number(state.interval))) {{
           return false;
         }}
       }} else if (first.kind === "image") {{
@@ -2052,11 +2192,15 @@ def render_browser_html(
       activeIndex = 0;
       showBanner(state.banner ? state.banner.message : "", state.banner ? state.banner.level : "warning");
       let paused = false;
-      if (first.kind === "video") {{
+      if (first.kind === "video" && !loopVideoMode(state)) {{
         stage.playState = state;
         stage.video.loop = state.mode === "single" ? !!state.loop : isSingleRepeatingVideoList(state);
         paused = stage.video.paused;
       }} else {{
+        if (first.kind === "video") {{
+          // Still looping, still silent; the running interval moves on.
+          stage.playState = state;
+        }}
         // The running interval reads activeState at each tick, so it
         // carries on into the new list. A one-picture repeating list has
         // nothing to advance to (as in scheduleImageAdvance).
@@ -2164,6 +2308,9 @@ def render_browser_html(
     function syncConfigValid(state) {{
       const s = state && state.sync;
       if (!s || s.mode !== "clock") return false;
+      // "once" lets a video play to its end, which no clock slot holds
+      // (the client drops such a sync; this is the page's own guard).
+      if (state.video_mode === "once") return false;
       const items = state.items;
       if (!Array.isArray(items) || !items.length) return false;
       const len = s.length;
@@ -3131,9 +3278,13 @@ def render_browser_html(
         const activeStage = getActiveStage();
         const videoVisible = activeStage.video.style.display === "block";
         const wasPaused = activeStage.video.paused;
-        if (videoVisible) {{
+        // A looping slideshow video pauses as a picture does (the clock
+        // or the interval stops with it); any other video pauses alone.
+        const loopSlide = videoVisible && loopVideoMode(activeState);
+        if (videoVisible && !loopSlide) {{
           if (wasPaused) {{
             activeStage.video.play().catch(() => {{}});
+            noteSound(activeStage.video);
             hideOsd();
             notifyPauseState(false);
             try {{ audioVis.setPaused(false); }} catch (_) {{}}
@@ -3152,21 +3303,34 @@ def render_browser_html(
           if (!syncPaused) {{
             syncPaused = true;
             clearSyncTimer();
+            if (loopSlide) activeStage.video.pause();
             showOsd("pause", "", "", null, 1000);
             notifyPauseState(true);
           }} else {{
             syncPaused = false;
+            const before = renderToken;
             paintSyncSlot(syncClockSlot());
+            // The clock slot still holds the video on screen: it plays on.
+            // (A new slot's item plays as it renders.)
+            if (renderToken === before) {{
+              const shown = getActiveStage();
+              if (shown.video.style.display === "block" && loopVideoMode(activeState)) {{
+                stagePlay(shown.video);
+              }}
+            }}
             scheduleSyncFlip();
             hideOsd();
             notifyPauseState(false);
           }}
         }} else {{
-          if (intervalHandle) {{
+          if (loopSlide ? !wasPaused : intervalHandle) {{
             stopTimers();
+            if (loopSlide) activeStage.video.pause();
             showOsd("pause", "", "", null, 1000);
             notifyPauseState(true);
           }} else {{
+            // stagePlay clears the interval, so it goes first.
+            if (loopSlide) stagePlay(activeStage.video);
             scheduleImageAdvance(activeState ? (activeState.interval || 5.0) : 5.0);
             hideOsd();
             notifyPauseState(false);
@@ -3216,6 +3380,8 @@ def render_browser_html(
           // Included so toggling clock-sync on/off over an otherwise
           // identical row re-applies (a plain items match wouldn't fire).
           sync: state.sync,
+          // So a new video_mode over the same list is applied.
+          video_mode: state.video_mode || null,
           transition: state.transition,
           transition_duration_ms: state.transition_duration_ms,
           video_fill_mode: state.video_fill_mode,
@@ -3238,6 +3404,7 @@ def render_browser_html(
             syncConfigValid(state) &&
             syncConfigValid(prevState) &&
             Number(prevState.interval) === Number(state.interval) &&
+            sameVideoMode(prevState, state) &&
             (prevState.sync.length === state.sync.length || isSameSyncPlaylist(prevState, state))
           ) {{
             softSwapSyncRow(state);

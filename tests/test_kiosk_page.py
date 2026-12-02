@@ -790,3 +790,364 @@ await advance(5000); spriteFrame();
 report(look("card"));
 """))
     assert out == [{"y": 490, "opacity": "", "shown": True}]
+
+
+# ---------------------------------------------------------------- Videos in a slideshow (video_mode)
+#
+# A ".mp4" name is a video, anything else a picture. The frame is not muted
+# and its volume is up, so a silent video is silent because of its mode.
+
+def mixed(names, *, interval=10.0, video_mode=None, clock=False, name=None) -> dict:
+    row = {**slideshow([], interval=interval), "muted": False, "volume": 80,
+           "items": [item("video" if n.endswith(".mp4") else "image", n) for n in names]}
+    if video_mode is not None:
+        row["video_mode"] = video_mode
+    if clock:
+        row["sync"] = {"mode": "clock", "length": len(names)}
+    if name is not None:
+        row["playlist_name"] = name
+    return row
+
+
+VIDEO_PRELUDE = """
+const sound = (v) => ({muted: v.muted, volume: v.volume, loop: v.loop, playing: !v.paused});
+const errorOsd = () => osdEl.classList.contains("visible") && osdEl.classList.contains("error");
+// Time passing with every playing video moving on (the progress watchdog
+// reads a still playhead as a stall).
+const play = async (ms) => {
+  for (let done = 0; done < ms; done += 500) {
+    for (const s of stages) if (!s.video.paused) s.video.currentTime += 0.5;
+    await advance(Math.min(500, ms - done));
+  }
+};
+"""
+
+
+def test_a_looping_video_in_a_synced_row_is_a_silent_moving_picture_on_the_clock(tmp_path):
+    out = run_page(tmp_path, scenario(VIDEO_PRELUDE + """
+await setState(row);
+await loadImage(img("a.jpg"), true);
+await play(10000);               // slot 1: v.mp4
+const v = vid("v.mp4");
+const before = stages[activeStageIndex].video === v;   // waits for its first frame
+await loadVideo(v);
+const on = {active: stages[activeStageIndex].video === v, index: activeIndex, ...sound(v)};
+v.onended();
+await flush();
+const ended = {index: activeIndex, shown: lastPaintedSrc};
+await setState({...row, muted: false, volume: 90});     // a volume change leaves it silent
+const louder = sound(v);
+await play(9999);
+const held = activeIndex;
+await play(1);
+await loadImage(img("c.jpg"), true);
+report({before, on, ended, louder, held, flipped: activeIndex, c: stages[activeStageIndex].image === img("c.jpg"),
+        failed: failedSrcs.size, errorOsd: errorOsd()});
+""", row=mixed(["a.jpg", "v.mp4", "c.jpg", "d.jpg"], video_mode="loop", clock=True)))
+    assert out == [{
+        "before": False,
+        "on": {"active": True, "index": 1, "muted": True, "volume": 0, "loop": True, "playing": True},
+        "ended": {"index": 1, "shown": "file:///media/v.mp4"},
+        "louder": {"muted": True, "volume": 0, "loop": True, "playing": True},
+        "held": 1, "flipped": 2, "c": True, "failed": 0, "errorOsd": False,
+    }]
+
+
+def test_a_cold_looping_video_shows_after_the_decode_wait(tmp_path):
+    out = run_page(tmp_path, scenario(VIDEO_PRELUDE + """
+await setState(row);                // slot 0: v.mp4, no frame yet
+const v = vid("v.mp4");
+await play(1499);
+const early = stages[activeStageIndex].video === v;
+await play(1);
+report({early, late: stages[activeStageIndex].video === v, playing: !v.paused});
+""", row=mixed(["v.mp4", "b.jpg"], video_mode="loop", clock=True)))
+    assert out == [{"early": False, "late": True, "playing": True}]
+
+
+def test_the_same_looping_video_in_the_next_slot_just_keeps_looping(tmp_path):
+    out = run_page(tmp_path, scenario(VIDEO_PRELUDE + """
+await setState(row);                // slot 0: v.mp4
+const v = vid("v.mp4");
+await loadVideo(v);
+const t0 = renderToken, sets = v.srcSets;
+await play(10000);               // slot 1: v.mp4 again
+report({renders: renderToken - t0, srcSets: v.srcSets - sets, banner: banner(), index: activeIndex,
+        active: stages[activeStageIndex].video === v, playing: !v.paused});
+""", row=mixed(["v.mp4", "v.mp4", "c.jpg", "d.jpg"], video_mode="loop", clock=True)))
+    assert out == [{"renders": 0, "srcSets": 0, "banner": "", "index": 1, "active": True, "playing": True}]
+
+
+def test_a_looping_video_free_running_is_advanced_by_the_interval(tmp_path):
+    out = run_page(tmp_path, scenario(VIDEO_PRELUDE + """
+await setState(list);
+const v = vid("v.mp4");
+await loadVideo(v);
+const on = sound(v);
+v.onended();
+await flush();
+const ended = activeIndex;
+await play(9999);
+const held = activeIndex;
+await play(1);
+const w = vid("w.mp4");
+await loadVideo(w);
+const next = {index: activeIndex, active: stages[activeStageIndex].video === w, ...sound(w)};
+await play(10000);
+report({on, ended, held, next, last: activeIndex, p: !!img("p.jpg")});
+""", list=mixed(["v.mp4", "w.mp4", "p.jpg"], video_mode="loop")))
+    assert out == [{
+        "on": {"muted": True, "volume": 0, "loop": True, "playing": True},
+        "ended": 0, "held": 0,
+        "next": {"index": 1, "active": True, "muted": True, "volume": 0, "loop": True, "playing": True},
+        "last": 2, "p": True,
+    }]
+
+
+def test_a_looping_video_pauses_and_resumes_on_the_clock(tmp_path):
+    out = run_page(tmp_path, scenario(VIDEO_PRELUDE + """
+await setState(row);                // slot 0: v.mp4
+const v = vid("v.mp4");
+await loadVideo(v);
+applyControl({action: "pause", token: 1});
+const paused = {sync: syncPaused, timer: syncTimeoutHandle === null, playing: !v.paused,
+                reported: last("pause_state").paused};
+const t0 = renderToken;
+await play(40000);               // four flips pass while paused; slot 0 again
+const still = {renders: renderToken - t0, index: activeIndex, playing: !v.paused};
+applyControl({action: "pause", token: 2});
+await flush();
+const resumed = {sync: syncPaused, renders: renderToken - t0, playing: !v.paused, muted: v.muted,
+                 reported: last("pause_state").paused};
+applyControl({action: "pause", token: 3});
+await play(10000);               // paused across a flip into slot 1
+applyControl({action: "pause", token: 4});
+await flush();
+await loadImage(img("b.jpg"), true);
+report({paused, still, resumed, after: {index: activeIndex, renders: renderToken - t0,
+        b: stages[activeStageIndex].image === img("b.jpg")}});
+""", row=mixed(["v.mp4", "b.jpg", "c.jpg", "d.jpg"], video_mode="loop", clock=True)))
+    assert out == [{
+        "paused": {"sync": True, "timer": True, "playing": False, "reported": True},
+        "still": {"renders": 0, "index": 0, "playing": False},
+        "resumed": {"sync": False, "renders": 0, "playing": True, "muted": True, "reported": False},
+        "after": {"index": 1, "renders": 1, "b": True},
+    }]
+
+
+def test_a_failing_looping_video_keeps_its_slot_and_the_order(tmp_path):
+    out = run_page(tmp_path, scenario(VIDEO_PRELUDE + """
+await setState(row);
+await loadImage(img("a.jpg"), true);
+await play(10000);               // slot 1: v.mp4
+const v = vid("v.mp4");
+v.onerror();
+await flush();
+const failing = {banner: banner(), errorOsd: errorOsd(), active: stages[activeStageIndex].video === v,
+                 index: activeIndex};
+await play(9999);                // no 3.5 s skip
+const held = activeIndex;
+await play(1);
+await loadImage(img("c.jpg"), true);
+report({failing, held, next: activeIndex, banner: banner(), failed: failedSrcs.size});
+""", row=mixed(["a.jpg", "v.mp4", "c.jpg", "d.jpg"], video_mode="loop", clock=True)))
+    assert out == [{
+        "failing": {"banner": "This video can't be played on this display", "errorOsd": False, "active": True,
+                    "index": 1},
+        "held": 1, "next": 2, "banner": "", "failed": 0,
+    }]
+
+
+def test_a_looping_video_that_never_shows_a_frame_keeps_its_interval(tmp_path):
+    out = run_page(tmp_path, scenario(VIDEO_PRELUDE + """
+await setState(list);               // v.mp4 never decodes: shown at 1.5 s, watchdog at 7 s
+await play(7000);
+const failing = {banner: banner(), errorOsd: errorOsd(), index: activeIndex};
+await play(4499);                // the interval runs from 1.5 s
+const held = activeIndex;
+await play(1);
+report({failing, held, next: activeIndex});
+""", list=mixed(["v.mp4", "p.jpg"], video_mode="loop")))
+    assert out == [{
+        "failing": {"banner": "This video can't be played on this display", "errorOsd": False, "index": 0},
+        "held": 0, "next": 1,
+    }]
+
+
+@pytest.mark.parametrize("mode", ["once", None])
+def test_once_or_no_video_mode_plays_a_video_to_its_end_with_its_sound(tmp_path, mode):
+    out = run_page(tmp_path, scenario(VIDEO_PRELUDE + """
+await setState(list);
+const v = vid("v.mp4");
+const shown = stages[activeStageIndex].video === v;   // no wait for its first frame
+await loadVideo(v);
+const on = sound(v);
+await play(30000);               // far past the interval: still playing
+const during = activeIndex;
+v.onended();
+await flush();
+const after = activeIndex;
+await loadImage(img("p.jpg"), true);
+await play(10000);
+report({shown, on, during, after, last: activeIndex});
+""", list=mixed(["v.mp4", "p.jpg", "q.jpg"], video_mode=mode)))
+    assert out == [{
+        "shown": True, "on": {"muted": False, "volume": 0.8, "loop": False, "playing": True},
+        "during": 0, "after": 1, "last": 2,
+    }]
+
+
+def test_once_with_a_sync_free_runs_on_the_page_too(tmp_path):
+    out = run_page(tmp_path, scenario("""
+await setState(row);
+report({sync: syncActive(), logged: events.some((e) => e.type === "slideshow_sync")});
+""", row=mixed(["v.mp4", "p.jpg"], video_mode="once", clock=True)))
+    assert out == [{"sync": False, "logged": True}]
+
+
+def test_a_new_video_mode_for_the_same_list_is_applied_and_a_resend_swaps_in_place(tmp_path):
+    out = run_page(tmp_path, scenario(VIDEO_PRELUDE + """
+await setState(looped);             // slot 0: v.mp4
+const v = vid("v.mp4");
+await loadVideo(v);
+const t0 = renderToken;
+await setState({...looped});        // unchanged: nothing happens
+const same = renderToken - t0;
+await setState(lap);                // the lap's fresh row, v.mp4 still at slot 0: swapped in place
+const swapped = {renders: renderToken - t0, active: stages[activeStageIndex].video === v, playing: !v.paused};
+await setState(plain);              // the same row without video_mode: applied
+const fresh = stages[activeStageIndex].video;
+const applied = {renders: renderToken - t0, muted: fresh.muted, loop: fresh.loop, src: fresh.src};
+await setState(lap);                // and back to loop: applied again
+report({same, swapped, applied, back: renderToken - t0});
+""", looped=mixed(["v.mp4", "b.jpg", "c.jpg", "d.jpg"], video_mode="loop", clock=True),
+        lap=mixed(["v.mp4", "d.jpg", "c.jpg", "b.jpg"], video_mode="loop", clock=True),
+        plain=mixed(["v.mp4", "d.jpg", "c.jpg", "b.jpg"], clock=True)))
+    assert out == [{
+        "same": 0,
+        "swapped": {"renders": 0, "active": True, "playing": True},
+        "applied": {"renders": 1, "muted": False, "loop": False, "src": "file:///media/v.mp4"},
+        "back": 2,
+    }]
+
+
+# ---------------------------------------------------------------- The music's override swaps a playing video
+#
+# The music turning on with mute_visual (video_mute_override) mid-video
+# replaces the <video> element to free Chromium's audio sink. The new element
+# must carry on as the old one would have.
+
+SWAP_PRELUDE = VIDEO_PRELUDE + """
+const onScreen = () => stages[activeStageIndex].video;
+"""
+
+SWAP_LISTS = {
+    "once": mixed(["v.mp4", "p.jpg", "q.jpg"], video_mode="once"),
+    "absent": mixed(["v.mp4", "p.jpg", "q.jpg"]),
+    "video_playlist": {**videos(["v.mp4", "p.mp4", "q.mp4"]), "muted": False, "volume": 80},
+}
+
+
+@pytest.mark.parametrize("kind", sorted(SWAP_LISTS))
+def test_a_swapped_video_still_ends_into_the_next_item(tmp_path, kind):
+    out = run_page(tmp_path, scenario(SWAP_PRELUDE + """
+await setState(s);
+const v = vid("v.mp4");
+await loadVideo(v);
+const heard = v.dataset.soundOpened === "true";
+await setState({...s, video_mute_override: true});
+const fresh = onScreen();
+const swap = {swapped: fresh !== v, oldQuiet: v.onended === null && v.onerror === null, muted: fresh.muted};
+await play(50);
+const reloaded = {src: fresh.src, playing: !fresh.paused};
+await loadVideo(fresh);
+await play(6000);                   // the new element moves: no stall, no failure
+const watched = {index: activeIndex, errorOsd: errorOsd()};
+fresh.onended();
+await flush();
+report({heard, swap, reloaded, watched, next: activeIndex});
+""", s=SWAP_LISTS[kind]))
+    assert out == [{
+        "heard": True,
+        "swap": {"swapped": True, "oldQuiet": True, "muted": True},
+        "reloaded": {"src": "file:///media/v.mp4", "playing": True},
+        "watched": {"index": 0, "errorOsd": False},
+        "next": 1,
+    }]
+
+
+@pytest.mark.parametrize("how", ["error", "no_frame", "stall"])
+def test_a_swapped_video_that_fails_fails_over_as_before(tmp_path, how):
+    fail = {
+        "error": "await advance(50); onScreen().onerror(); await flush();",
+        "no_frame": "await advance(50); await advance(7000);",
+        "stall": "await advance(50); await loadVideo(onScreen()); await advance(3000);",
+    }[how]
+    out = run_page(tmp_path, scenario(SWAP_PRELUDE + """
+await setState(s);
+const v = vid("v.mp4");
+await loadVideo(v);
+await setState({...s, video_mute_override: true});
+const swapped = onScreen() !== v;
+""" + fail + """
+const failing = {osd: errorOsd() ? osdValueEl.textContent : "", index: activeIndex};
+await advance(3500);
+report({swapped, failing, next: activeIndex});
+""", s=SWAP_LISTS["once"]))
+    assert out == [{
+        "swapped": True,
+        "failing": {"osd": "This video can't be played on this display", "index": 0},
+        "next": 1,
+    }]
+
+
+@pytest.mark.parametrize("clock", [True, False])
+def test_a_looping_video_is_not_swapped_and_keeps_its_turn(tmp_path, clock):
+    out = run_page(tmp_path, scenario(SWAP_PRELUDE + """
+await setState(s);                  // slot 0 (or first): v.mp4
+const v = vid("v.mp4");
+await loadVideo(v);
+await setState({...s, video_mute_override: true});
+const kept = {same: onScreen() === v, muted: v.muted, loop: v.loop, playing: !v.paused,
+              srcSets: v.srcSets, heard: v.dataset.soundOpened === "true"};
+await play(9999);
+const held = activeIndex;
+await play(1);
+await loadImage(img("b.jpg"), true);
+report({kept, held, next: activeIndex, b: stages[activeStageIndex].image === img("b.jpg")});
+""", s=mixed(["v.mp4", "b.jpg", "c.jpg", "d.jpg"], video_mode="loop", clock=clock)))
+    assert out == [{
+        "kept": {"same": True, "muted": True, "loop": True, "playing": True, "srcSets": 1, "heard": False},
+        "held": 0, "next": 1, "b": True,
+    }]
+
+
+def test_a_looping_video_on_an_element_that_played_with_sound_is_swapped(tmp_path):
+    """The stage's element is reused across items: one that played a video
+    with its sound earlier still holds the sink, so it is replaced even for a
+    looping video, and the new element stays silent, looping, on the clock."""
+    out = run_page(tmp_path, scenario(SWAP_PRELUDE + """
+await setState(once);               // v.mp4 plays with sound on stage 1
+const v = vid("v.mp4");
+await loadVideo(v);
+await setState(row);                // slot 0: b.jpg on stage 0
+await loadImage(img("b.jpg"), true);
+await play(10000);                  // slot 1: w.mp4, on stage 1's element again
+const w = vid("w.mp4");
+await loadVideo(w);
+const reused = {same: w === v, heard: w.dataset.soundOpened === "true", muted: w.muted};
+await setState({...row, video_mute_override: true});
+const fresh = onScreen();
+await play(50);
+const swapped = {swapped: fresh !== w, muted: fresh.muted, loop: fresh.loop, src: fresh.src};
+await loadVideo(fresh);
+await play(9950);                   // slot 2: c.jpg
+await loadImage(img("c.jpg"), true);
+report({reused, swapped, next: activeIndex, c: stages[activeStageIndex].image === img("c.jpg")});
+""", once=mixed(["v.mp4", "p.jpg"], video_mode="once"),
+        row=mixed(["b.jpg", "w.mp4", "c.jpg", "d.jpg"], video_mode="loop", clock=True)))
+    assert out == [{
+        "reused": {"same": True, "heard": True, "muted": True},
+        "swapped": {"swapped": True, "muted": True, "loop": True, "src": "file:///media/w.mp4"},
+        "next": 2, "c": True,
+    }]

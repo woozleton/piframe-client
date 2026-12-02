@@ -159,6 +159,37 @@ server-side model (timetable generation, dedup registry, degradation
 ladder) is documented in the woozlescape repo at
 `docs/subsystems/display-sync.md`.
 
+### Videos in a slideshow
+
+A slideshow's `images` may hold videos too (same path form as pictures).
+How a video takes its turn is the optional `video_mode`:
+
+```json
+{ "images": ["/mnt/nas/garden/a.jpg", "/mnt/nas/garden/rain.mp4"],
+  "interval": 8.0, "video_mode": "loop",
+  "sync": { "mode": "clock", "length": 2 } }
+```
+
+- `"loop"`: a video is a moving picture. It is always muted (whatever the
+  frame's mute or volume), loops, and stays exactly a picture's time: its
+  clock slot with `sync`, else `interval`. Ending never moves the list.
+  Pause and resume work as for a picture (a synced one resumes on the
+  clock slot); the same video in the next slot just keeps looping. Its
+  stage waits for the first frame (at most 1.5 s, like a picture's
+  decode), so the cross-fade never shows black. A video that fails shows a
+  quiet banner and keeps its slot's time: no error overlay, no skip, the
+  order unchanged
+- `"once"`: a picture stays `interval`, a video plays once to its end
+  with the frame's normal sound (the music's `mute_visual` still mutes
+  it), then the list moves on. Never clock-synced: a `sync` sent with it
+  is dropped (logged as `slideshow_sync_ignored`) and the list free-runs
+- absent, or any other value: as before (a free-running slideshow plays a
+  video to its end, like `"once"`)
+
+A change of `video_mode` for the same list is applied; an unchanged
+re-send still swaps in place. The frame lists `slide_video` in `features`
+when it can do this; the manager sends videos in a slideshow only then.
+
 ## Mural / Clock-Synced Video
 
 The `sync_video` command plays one looping video slaved to the same NTP
@@ -877,7 +908,9 @@ Heartbeat fields the server cares about:
 - `client_version` - short SHA, computed once at boot
 - `features` - what this client can do (`CLIENT_FEATURES`), also sent
   in `register`: `grow_row` (a longer synced row for the same playlist
-  swaps in place; see the clock-synced slideshow above)
+  swaps in place; see the clock-synced slideshow above) and `slide_video`
+  (a slideshow may hold videos and carry `video_mode`; see
+  [Videos in a slideshow](#videos-in-a-slideshow))
 - `last_update` - whatever the marker contained, echoed every tick
   until the server's TTL clears the result UI-side
 
@@ -1295,6 +1328,14 @@ Both mute actions are needed:
 - `pactl set-sink-input-mute` alone isn't enough because future
   videos load with their own audio that competes until the next
   re-evaluation runs
+
+When the override turns on while a video is on screen, the page also
+replaces that `<video>` element with a fresh muted one (only a new
+element frees Chromium's audio sink). The new element carries on as the
+old one would have: it advances the list at its end, and fails over and
+is watched the same way. A looping slideshow video (`video_mode:
+"loop"`) is left alone, since it has been silent all along, unless its
+element played another video with sound earlier.
 
 ### Chromium sink-input drift correction
 

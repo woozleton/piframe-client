@@ -288,7 +288,13 @@ SPRITE_FX = 1
 # playlist (same playlist_name, still holding the picture on screen) swaps in
 # place on the page: no repaint unless the current slot's picture changed, and
 # a pause holds. The manager sends a longer row only to frames that list it.
-CLIENT_FEATURES = ("grow_row",)
+# "slide_video": a slideshow may hold videos and carry `video_mode`: "loop"
+# (each video muted and looping for a picture's turn, clock-synced or not)
+# or "once" (each plays to its end, free-running). The manager sends a video
+# in a slideshow only to frames that list it.
+CLIENT_FEATURES = ("grow_row", "slide_video")
+# The slideshow's `video_mode` values; anything else counts as absent.
+SLIDESHOW_VIDEO_MODES = ("loop", "once")
 _SPRITE_WEB_HOST_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789.-")
 
 
@@ -1588,6 +1594,7 @@ class BrowserController:
         shuffle: bool,
         idle_media: str,
         sync: Optional[Dict[str, Any]] = None,
+        video_mode: Optional[str] = None,
     ) -> bool:
         if not self._ensure_running():
             _log(
@@ -1632,6 +1639,10 @@ class BrowserController:
                     # ad-hoc slideshow); the browser ignores a null sync
                     # and free-runs. Old kiosk templates ignore the field.
                     "sync": sync,
+                    # A slideshow's videos: "loop" (muted, looping, a
+                    # picture's turn), "once" (played to their end) or
+                    # None (as before). Old kiosk templates ignore it.
+                    "video_mode": video_mode,
                     "transition": BROWSER_TRANSITION,
                     "transition_duration_ms": BROWSER_TRANSITION_DURATION_MS,
                     "video_fill_mode": BROWSER_VIDEO_FILL_MODE,
@@ -1728,6 +1739,7 @@ class BrowserController:
         shuffle: bool = False,
         sync: Optional[Dict[str, Any]] = None,
         playlist_name: str = "",
+        video_mode: Optional[str] = None,
     ) -> bool:
         if not items:
             return False
@@ -1750,6 +1762,7 @@ class BrowserController:
             shuffle=shuffle,
             idle_media=self._pick_existing_idle_media(_default_idle_media()),
             sync=sync,
+            video_mode=video_mode,
         ):
             return False
         self.slideshow_active = True
@@ -2806,6 +2819,9 @@ class PiFrameClient:
         # playlist, freshly shuffled row) is recognized and treated as
         # continuous instead of an ad-hoc restart.
         self.current_sync: Optional[Dict[str, Any]] = None
+        # The active slideshow's video_mode ("loop" / "once" / None), so a
+        # re-send that changes only the mode is applied, not skipped.
+        self.current_video_mode: Optional[str] = None
         # Mural (clock-slaved single video) descriptor
         # ({"mode": "clock_video", "epoch": s, "duration": s,
         # "latency_ms": n}) or None. Set by _handle_sync_video, cleared
@@ -3421,6 +3437,18 @@ class PiFrameClient:
             return None
         return {"mode": "clock", "length": int(length)}
 
+    @staticmethod
+    def _extract_video_mode(data: Dict[str, Any], params: Dict[str, Any]) -> Optional[str]:
+        """The slideshow's `video_mode`: "loop", "once", or None (absent, or
+        any other value, which plays the list as before)."""
+        raw = params.get("video_mode", data.get("video_mode"))
+        if raw is None:
+            return None
+        if isinstance(raw, str) and raw in SLIDESHOW_VIDEO_MODES:
+            return raw
+        _log("slideshow_video_mode_ignored", video_mode=str(raw)[:40])
+        return None
+
     def _handle_slideshow(self, data: Dict[str, Any], params: Dict[str, Any]) -> None:
         playlist_name, playlist_id = self._playlist_context(data, params)
         images = self._normalized_items(params.get("images"), data.get("images"))
@@ -3429,12 +3457,19 @@ class PiFrameClient:
             params.get("shuffle", data.get("shuffle", False)), default=False
         )
         sync = self._extract_sync(data, params)
+        video_mode = self._extract_video_mode(data, params)
+        if video_mode == "once" and sync:
+            # "once" lets each video play to its end, which a clock slot
+            # cannot hold: free-run, as for any sync that cannot apply.
+            _log("slideshow_sync_ignored", reason="video_mode_once")
+            sync = None
         _log(
             "slideshow_command",
             images=len(images),
             interval=params.get("interval", data.get("interval", "?")),
             shuffle=shuffle_flag,
             sync=bool(sync),
+            video_mode=video_mode or "",
             playlist_id=playlist_id or "",
         )
         try:
@@ -3442,10 +3477,12 @@ class PiFrameClient:
         except (TypeError, ValueError):
             interval = 5.0
         # Snapshot the prior slideshow identity BEFORE overwriting it so
-        # the lap-re-send check below can compare against it.
+        # the identical-re-send and lap-re-send checks below compare
+        # against it.
         prev_sync = self.current_sync
         prev_interval = self.current_interval
         prev_playlist_id = self.current_playlist_id
+        prev_video_mode = self.current_video_mode
         self.current_playlist_name = playlist_name
         self.current_playlist_id = playlist_id
         if (
@@ -3455,12 +3492,18 @@ class PiFrameClient:
             and self.renderer.slideshow_active
             and images == self.current_slideshow
             and float(interval) == float(self.current_interval)
-            and playlist_id == self.current_playlist_id
+            and playlist_id == prev_playlist_id
             and sync == self.current_sync
+            and video_mode == prev_video_mode
         ):
             return
         if images and self.renderer.play_slideshow(
-            images, interval, shuffle=shuffle_flag, sync=sync, playlist_name=playlist_name
+            images,
+            interval,
+            shuffle=shuffle_flag,
+            sync=sync,
+            playlist_name=playlist_name,
+            video_mode=video_mode,
         ):
             self.current_slideshow = list(self.renderer.slideshow_images) or images
             self.current_video = ""
@@ -3468,6 +3511,7 @@ class PiFrameClient:
             self.current_interval = float(interval)
             self.current_shuffle = shuffle_flag
             self.current_sync = sync
+            self.current_video_mode = video_mode
             # Starting a slideshow leaves mural mode; drop the mural mirror
             # (the renderer state now carries the slideshow clock sync, not
             # the clock_video one).
@@ -3485,6 +3529,7 @@ class PiFrameClient:
                 and bool(prev_sync)
                 and playlist_id == prev_playlist_id
                 and float(interval) == float(prev_interval)
+                and video_mode == prev_video_mode
             )
             if not is_sync_resend:
                 self.slideshow_started_at = time.time()
