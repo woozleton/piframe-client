@@ -292,11 +292,12 @@ SPRITE_FX = 1
 # (each video muted and looping for a picture's turn, clock-synced or not)
 # or "once" (each plays to its end, free-running). The manager sends a video
 # in a slideshow only to frames that list it.
-# "moving_picture": a slideshow may carry `moving`, a picture's prepared clip
-# (a short video whose first and last frames are the picture) with how often
-# it plays (`gap`, `random`) and whether it is heard (`sound`). The picture
-# rests on the clip's first frame and now and then plays it once, timed like
-# a picture. The manager sends `moving` only to frames that list it.
+# "moving_picture": a slideshow may carry `moving`, a picture's prepared file
+# (each of its clips as a segment between holds of the still, `segments`) with
+# how often it plays (`gap`, `random`), which clip (`shuffle`) and whether it
+# is heard (`sound`). The picture rests on a still frame of the file and now
+# and then plays one segment, timed like a picture. The manager sends
+# `moving` only to frames that list it.
 CLIENT_FEATURES = ("grow_row", "slide_video", "moving_picture")
 # The slideshow's `video_mode` values; anything else counts as absent.
 SLIDESHOW_VIDEO_MODES = ("loop", "once")
@@ -1567,9 +1568,10 @@ class BrowserController:
     def _make_slide_item(self, path_str: str, moving: Optional[Dict[str, Dict[str, Any]]]) -> Dict[str, Any]:
         """_make_item, plus a picture's moving version when the slideshow
         carries one for it (`moving`: normalized picture path -> {"clip":
-        normalized clip path, "gap", "random", "sound"}). The item stays a
-        picture: its kind and its src (the still, the page's fallback) are
-        unchanged; `moving.clip` is the prepared clip's file URI."""
+        normalized path of the prepared file, "segments", "gap", "random",
+        "shuffle", "sound"}). The item stays a picture: its kind and its src
+        (the still, the page's fallback) are unchanged; `moving.clip` is the
+        prepared file's URI."""
         item = self._make_item(path_str)
         spec = (moving or {}).get(path_str)
         if spec and item["kind"] == "image":
@@ -1579,8 +1581,10 @@ class BrowserController:
                 return item
             item["moving"] = {
                 "clip": clip_src,
+                "segments": [list(pair) for pair in spec["segments"]],
                 "gap": spec["gap"],
                 "random": spec["random"],
+                "shuffle": spec["shuffle"],
                 "sound": spec["sound"],
             }
         return item
@@ -3508,18 +3512,39 @@ class PiFrameClient:
             return int(raw) if float(raw).is_integer() else float(raw)
         return MOVING_GAP_DEFAULT_S
 
+    @staticmethod
+    def _moving_segments(raw: Any) -> List[List[float]]:
+        """A moving version's `segments`: the [start, stop] pairs of seconds
+        in its prepared file with 0 <= start < stop, in order. Pairs that are
+        not that are left out; anything that is not a list gives none."""
+        if not isinstance(raw, list):
+            return []
+        segments: List[List[float]] = []
+        for pair in raw:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                continue
+            start, stop = pair
+            if any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in (start, stop)):
+                continue
+            if not (math.isfinite(start) and math.isfinite(stop)) or start < 0 or stop <= start:
+                continue
+            segments.append([float(start), float(stop)])
+        return segments
+
     @classmethod
     def _extract_moving(
         cls, data: Dict[str, Any], params: Dict[str, Any], raw_images: Any
     ) -> Dict[str, Dict[str, Any]]:
         """The slideshow's `moving`: an entry of `images` (exactly as sent)
-        -> its prepared clip and settings, re-keyed by the normalized picture
-        path, the clip path normalized like any media path. Each value is
-        {"clip": path, "gap": 0 | seconds | "turn", "random": bool, "sound":
-        bool}; a bare string is that clip with the defaults (gap 60, random
-        on, sound off), a missing or bad setting its default. Keys not in
-        `images` and values with no clip are dropped; a `moving` that is not
-        an object counts as absent."""
+        -> its prepared file, the file's segments and the settings, re-keyed
+        by the normalized picture path, the file's path normalized like any
+        media path. Each value is {"clip": path, "segments": [[start, stop],
+        ...], "gap": 0 | seconds | "turn", "random": bool, "shuffle": bool,
+        "sound": bool}; a missing or bad setting is its default (gap 60,
+        random on, shuffle on, sound off). Keys not in `images`, and values
+        with no file or no usable segment (a bare string has none), are
+        dropped: that picture is an ordinary still. A `moving` that is not an
+        object counts as absent."""
         raw = params.get("moving", data.get("moving"))
         if raw is None:
             return {}
@@ -3535,18 +3560,23 @@ class PiFrameClient:
             if not isinstance(key, str) or key not in sent:
                 dropped += 1
                 continue
-            if isinstance(value, str):
-                value = {"clip": value}
             clip = value.get("clip") if isinstance(value, dict) else None
             if not isinstance(clip, str) or not clip.strip():
                 dropped += 1
                 continue
+            segments = cls._moving_segments(value.get("segments"))
+            if not segments:
+                dropped += 1
+                continue
             random_flag = value.get("random", True)
+            shuffle_flag = value.get("shuffle", True)
             sound_flag = value.get("sound", False)
             moving[_normalize_media_url(key)] = {
                 "clip": _normalize_media_url(clip),
+                "segments": segments,
                 "gap": cls._moving_gap(value.get("gap", MOVING_GAP_DEFAULT_S)),
                 "random": random_flag if isinstance(random_flag, bool) else True,
+                "shuffle": shuffle_flag if isinstance(shuffle_flag, bool) else True,
                 "sound": sound_flag if isinstance(sound_flag, bool) else False,
             }
         if dropped:

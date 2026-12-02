@@ -1254,36 +1254,70 @@ def render_browser_html(
     }}
 
     /* =================================================================
-       Moving pictures (item.moving: {{clip, gap, random, sound}}).
+       Moving pictures (item.moving: {{clip, segments, gap, random,
+       shuffle, sound}}).
        ----------------------------------------------------------------
-       A picture with a prepared clip (a short video whose first and
-       last frames are the picture) rests on the clip's <video> PAUSED
-       ON ITS FIRST FRAME, never on the separate still (its pixels differ
-       slightly from a video frame). Now and then it plays the clip once
-       and goes back to the first frame, paused: the last frame equals
-       the first, so neither end shows a seam. The item is timed exactly
-       like a picture (the clock slot, or the interval); a play never
-       moves the list. The waits (gap / random) run only while the item
-       is shown and not paused, and a play starts only with the clip's
-       length plus 3 s of the turn left. Muted at rest; with sound on, a
-       play is heard under the frame's own rules (its mute and volume,
-       the music's video_mute_override). The state lives on the stage
-       (stage.moving), so a lap swap or a list that carries on with the
-       item on screen leaves the clip and its timers untouched.
+       A picture with a moving version has ONE prepared file holding each
+       of its clips as a segment: the still held, a dissolve into the
+       clip, the clip, a dissolve back, the still held; every hold shows
+       the same still. The picture rests on that file's <video> PAUSED ON
+       A STILL FRAME (time 0 at first), never on the separate still (its
+       pixels differ slightly from a video frame). To come alive it picks
+       a segment, seeks to its start (a still frame, so the seek cannot
+       be seen), plays, and pauses at its stop (a still frame in the
+       closing hold). The item is timed exactly like a picture (the clock
+       slot, or the interval); a play never moves the list. The waits
+       (gap / random) run only while the item is shown and not paused,
+       and a play starts only with the segment's length plus 3 s of the
+       turn left. Muted at rest; with sound on, a play is heard under the
+       frame's own rules (its mute and volume, the music's
+       video_mute_override). The state lives on the stage (stage.moving),
+       so a lap swap or a list that carries on with the item on screen
+       leaves the file and its timers untouched.
        ================================================================= */
     const MOVING_MARGIN_MS = 3000;
     const MOVING_ALWAYS_FIRST_MS = 1000;
     const MOVING_ALWAYS_NEXT_MS = 500;
     const MOVING_DEFAULT_GAP_S = 60;
-    // A seek back to the first frame that never reports seeked is taken
-    // as landed after this long, so the plays never stop for it.
+    // A seek that never reports seeked is taken as landed after this long,
+    // so the plays never stop for it.
     const MOVING_SEEK_WAIT_MS = 1000;
+    // Where requestVideoFrameCallback is missing, the playhead is read this
+    // often during a play, so a pause at a segment's stop overshoots by at
+    // most this (the stop is 0.25 s inside a still hold).
+    const MOVING_WATCH_MS = 40;
+    // A play that has not reached its stop this long after it should have
+    // (a stalled decoder) is paused where it is.
+    const MOVING_PLAY_GUARD_MS = 5000;
     let movingSoundRefusalLogged = false;
+    // The segment last played for each prepared file (by its path), while
+    // the page lives: "in order" carries on from it on a later turn, and
+    // "shuffle" never plays it twice in a row.
+    const movingLastSegment = new Map();
 
+    // A moving version's segments: [start, stop] pairs of seconds with
+    // 0 <= start < stop. Unusable pairs are left out.
+    function movingSegmentsOf(spec) {{
+      if (!spec || !Array.isArray(spec.segments)) return [];
+      const out = [];
+      for (const pair of spec.segments) {{
+        if (!Array.isArray(pair) || pair.length !== 2) continue;
+        const start = pair[0];
+        const stop = pair[1];
+        if (typeof start !== "number" || typeof stop !== "number") continue;
+        if (!isFinite(start) || !isFinite(stop) || start < 0 || stop <= start) continue;
+        out.push([start, stop]);
+      }}
+      return out;
+    }}
+
+    // The item's moving version, or null (a plain picture): it needs a
+    // file and at least one usable segment.
     function movingSpecOf(item) {{
       if (!item || item.kind !== "image" || !item.moving || typeof item.moving !== "object") return null;
       const clip = item.moving.clip;
-      return typeof clip === "string" && clip ? item.moving : null;
+      if (typeof clip !== "string" || !clip) return null;
+      return movingSegmentsOf(item.moving).length ? item.moving : null;
     }}
 
     function movingClipOf(item) {{
@@ -1291,13 +1325,18 @@ def render_browser_html(
       return spec ? spec.clip : null;
     }}
 
-    // The same picture with the same clip: one showing, not two.
+    // The same picture, moving or not alike: one showing, not two. (A new
+    // file or new segments for it reload at rest; see movingAdoptOnScreen.)
     function sameShowing(a, b) {{
-      return !!a && !!b && a.src === b.src && movingClipOf(a) === movingClipOf(b);
+      return !!a && !!b && a.src === b.src && !!movingSpecOf(a) === !!movingSpecOf(b);
+    }}
+
+    function sameSegments(a, b) {{
+      return JSON.stringify(a) === JSON.stringify(b);
     }}
 
     // The settings, read defensively; a change applies from the next wait
-    // (or the next play, for sound).
+    // (or the next play, for sound and the choice of segment).
     function movingAdopt(m, item) {{
       const spec = movingSpecOf(item) || {{}};
       const gap = spec.gap;
@@ -1309,20 +1348,59 @@ def render_browser_html(
         m.gap = MOVING_DEFAULT_GAP_S;
       }}
       m.random = spec.random !== false;
+      m.shuffle = spec.shuffle !== false;
       m.sound = spec.sound === true;
       m.item = item;
     }}
 
     // A list that carries on with the moving picture on screen hands it
-    // its (possibly new) settings without touching the clip.
+    // its (possibly new) settings without touching the file. A new file or
+    // new segments (a clip added or removed) reload at rest, never in the
+    // middle of a play.
     function movingAdoptOnScreen(item) {{
       const m = getActiveStage().moving;
-      if (m && movingClipOf(item) === m.clip) movingAdopt(m, item);
+      const spec = movingSpecOf(item);
+      if (!m || !spec) return;
+      movingAdopt(m, item);
+      lastPaintedClip = spec.clip;
+      const segments = movingSegmentsOf(spec);
+      const target = m.reloadTo || {{ clip: m.clip, segments: m.segments }};
+      if (spec.clip === target.clip && sameSegments(segments, target.segments)) return;
+      if (spec.clip === m.clip && !m.reloadTo) {{
+        // The same file with other segments: nothing to load.
+        m.segments = segments;
+        m.nextSegment = null;
+        return;
+      }}
+      m.reloadTo = {{ clip: spec.clip, segments }};
+      movingSwap(m);
     }}
 
-    function movingLengthMs(m) {{
-      const d = Number(m.stage.video.duration);
-      return isFinite(d) && d > 0 ? d * 1000 : null;
+    // Which segment plays next (the contract's rule): the only one; at
+    // random among the others than the one just played; or the next in
+    // order after the one last played for this file, from the first.
+    function movingChooseSegment(m) {{
+      const n = m.segments.length;
+      if (n <= 1) return 0;
+      const last = movingLastSegment.has(m.clip) ? movingLastSegment.get(m.clip) : -1;
+      if (!m.shuffle) return (last + 1) % n;
+      if (last < 0 || last >= n) return Math.min(n - 1, Math.floor(Math.random() * n));
+      const pick = Math.min(n - 2, Math.floor(Math.random() * (n - 1)));
+      return pick >= last ? pick + 1 : pick;
+    }}
+
+    // The segment the next play uses, chosen once and kept until it plays
+    // (so "Once a turn" times the play by the segment that will play).
+    function movingNextSegment(m) {{
+      if (m.nextSegment === null || m.nextSegment >= m.segments.length) {{
+        m.nextSegment = movingChooseSegment(m);
+      }}
+      return m.nextSegment;
+    }}
+
+    function movingLengthMs(m, index) {{
+      const seg = m.segments[index];
+      return seg ? (seg[1] - seg[0]) * 1000 : null;
     }}
 
     function movingUniform(lo, hi) {{
@@ -1356,8 +1434,8 @@ def render_browser_html(
     function movingFirstWaitMs(m) {{
       if (m.gap === "turn") {{
         // One play per showing, somewhere between 3 s in and late enough
-        // that it ends 3 s before the turn does.
-        const length = movingLengthMs(m);
+        // that the chosen segment ends 3 s before the turn does.
+        const length = movingLengthMs(m, movingNextSegment(m));
         if (length === null) return null;
         const end = movingTurnEndMs(m.item);
         const turnMs = isFinite(end)
@@ -1432,6 +1510,51 @@ def render_browser_html(
       }} catch (_) {{ /* ignore */ }}
     }}
 
+    function movingStopWatch(m) {{
+      m.watchToken += 1;
+      if (m.watchHandle) {{
+        window.clearInterval(m.watchHandle);
+        m.watchHandle = null;
+      }}
+      if (m.guard) {{
+        window.clearTimeout(m.guard);
+        m.guard = null;
+      }}
+    }}
+
+    // Watches the playhead during a play and pauses it at the segment's
+    // stop: on every frame Chromium presents (requestVideoFrameCallback),
+    // else every MOVING_WATCH_MS (timeupdate alone can be 250 ms apart).
+    // A guard pauses a play that stalls short of its stop.
+    function movingWatch(m) {{
+      movingStopWatch(m);
+      const v = m.stage.video;
+      const token = m.watchToken;
+      const stop = m.segments[m.playingSegment][1];
+      const reached = (t) => {{
+        if (token !== m.watchToken || !m.playing) return true;
+        if (t >= stop) {{
+          movingStopped(m);
+          return true;
+        }}
+        return false;
+      }};
+      if (typeof v.requestVideoFrameCallback === "function") {{
+        const onFrame = (_now, meta) => {{
+          const t = meta && typeof meta.mediaTime === "number" ? meta.mediaTime : v.currentTime;
+          if (!reached(t) && token === m.watchToken) v.requestVideoFrameCallback(onFrame);
+        }};
+        v.requestVideoFrameCallback(onFrame);
+      }} else {{
+        m.watchHandle = window.setInterval(() => {{ reached(v.currentTime); }}, MOVING_WATCH_MS);
+      }}
+      const leftMs = Math.max(0, (stop - (Number(v.currentTime) || 0)) * 1000);
+      m.guard = window.setTimeout(() => {{
+        m.guard = null;
+        if (token === m.watchToken && m.playing) movingStopped(m);
+      }}, leftMs + MOVING_PLAY_GUARD_MS);
+    }}
+
     function movingStartPlayback(m) {{
       const v = m.stage.video;
       const started = v.play();
@@ -1439,6 +1562,7 @@ def render_browser_html(
       if (started && typeof started.catch === "function") {{
         started.catch(() => movingPlayRefused(m, v));
       }}
+      movingWatch(m);
     }}
 
     // play() was refused: with sound, Chromium's autoplay rules; play it
@@ -1457,44 +1581,78 @@ def render_browser_html(
         }}
         return;
       }}
+      movingStopWatch(m);
       m.playing = false;
       m.soundRefused = false;
       movingWait(m, movingNextWaitMs(m));
     }}
 
+    function movingSeekTo(m, seconds) {{
+      const v = m.stage.video;
+      m.seeking = true;
+      if (m.seekTimer) window.clearTimeout(m.seekTimer);
+      m.seekTimer = window.setTimeout(() => movingSeeked(m), MOVING_SEEK_WAIT_MS);
+      v.currentTime = seconds;
+    }}
+
+    // A play: the chosen segment, from its start (a still frame) to its
+    // stop (a still frame). The seek happens paused, and Chromium keeps the
+    // frame it shows until the seek has its own, so nothing changes on
+    // screen until the play does.
     function movingPlay(m) {{
       if (!movingRunning(m) || m.playing || m.broken) return;
       if (m.seeking || m.swapping) {{
-        // Back on the first frame (or on the new element) first.
+        // On a still frame (or on the new element) first.
         m.playWhenSettled = true;
         return;
       }}
-      const length = movingLengthMs(m);
+      const index = movingNextSegment(m);
+      const length = movingLengthMs(m, index);
       // Too little of the turn left for a whole play: none this showing
       // (any later moment would have even less).
       if (length === null || movingTurnEndMs(m.item) - Date.now() < length + MOVING_MARGIN_MS) return;
+      const v = m.stage.video;
+      const start = m.segments[index][0];
       m.playing = true;
+      m.playingSegment = index;
+      m.nextSegment = null;
       m.soundRefused = false;
-      movingSetSound(m);
-      movingStartPlayback(m);
+      movingLastSegment.set(m.clip, index);
+      if (Math.abs((Number(v.currentTime) || 0) - start) < 0.001) {{
+        movingSetSound(m);
+        movingStartPlayback(m);
+      }} else {{
+        movingSeekTo(m, start);
+      }}
     }}
 
-    // The end of a play: back to the first frame, paused, without hiding
-    // the element. The last frame equals the first, and Chromium keeps the
-    // last frame up until the seek has its frame, so nothing changes on
-    // screen. Muted again at once.
-    function movingEnded(m) {{
-      if (m.stage.moving !== m) return;
-      const v = m.stage.video;
+    // The playhead reached the segment's stop: pause there (a still
+    // frame) and rest. Muted again at once.
+    function movingStopped(m) {{
+      if (m.stage.moving !== m || !m.playing) return;
+      movingStopWatch(m);
+      try {{ m.stage.video.pause(); }} catch (_) {{}}
       m.playing = false;
       m.soundRefused = false;
       m.plays += 1;
       movingSetSound(m);
+      if (m.swapPending || m.reloadTo) movingSwap(m);
+      movingWait(m, movingNextWaitMs(m));
+    }}
+
+    // The file ended before the segment's stop: back to time 0 (a still
+    // frame), paused.
+    function movingEnded(m) {{
+      if (m.stage.moving !== m) return;
+      const v = m.stage.video;
+      const wasPlaying = m.playing;
+      movingStopWatch(m);
+      m.playing = false;
+      m.soundRefused = false;
+      if (wasPlaying) m.plays += 1;
+      movingSetSound(m);
       try {{ v.pause(); }} catch (_) {{}}
-      m.seeking = true;
-      if (m.seekTimer) window.clearTimeout(m.seekTimer);
-      m.seekTimer = window.setTimeout(() => movingSeeked(m), MOVING_SEEK_WAIT_MS);
-      v.currentTime = 0;
+      movingSeekTo(m, 0);
       movingWait(m, movingNextWaitMs(m));
     }}
 
@@ -1505,7 +1663,16 @@ def render_browser_html(
       }}
       if (!m.seeking || m.stage.moving !== m) return;
       m.seeking = false;
-      if (m.swapPending) {{
+      if (m.playing) {{
+        // On the segment's start: play (unless paused meanwhile; the
+        // thaw starts it).
+        if (!m.frozen) {{
+          movingSetSound(m);
+          movingStartPlayback(m);
+        }}
+        return;
+      }}
+      if (m.swapPending || m.reloadTo) {{
         movingSwap(m);
       }} else if (m.playWhenSettled) {{
         m.playWhenSettled = false;
@@ -1524,7 +1691,8 @@ def render_browser_html(
     }}
 
     // The item left the screen (another stage took over): no more plays.
-    // A play in flight finishes under the cross-fade; resetStage frees it.
+    // A play in flight still stops at its segment's stop under the
+    // cross-fade; resetStage frees it.
     function movingLeave(stage) {{
       const m = stage && stage.moving;
       if (!m) return;
@@ -1540,6 +1708,7 @@ def render_browser_html(
       if (!m) return;
       stage.moving = null;
       m.left = true;
+      movingStopWatch(m);
       if (m.timer) window.clearTimeout(m.timer);
       if (m.seekTimer) window.clearTimeout(m.seekTimer);
       m.timer = null;
@@ -1559,6 +1728,7 @@ def render_browser_html(
         m.waitMs = Math.max(0, m.dueAt - Date.now());
       }}
       if (m.playing) {{
+        movingStopWatch(m);
         try {{ stage.video.pause(); }} catch (_) {{}}
       }}
     }}
@@ -1569,6 +1739,8 @@ def render_browser_html(
       m.frozen = false;
       if (!m.shown || m.left) return;
       if (m.playing) {{
+        // Still seeking to the start: seeked starts it.
+        if (m.seeking) return;
         movingSetSound(m);
         movingStartPlayback(m);
       }} else {{
@@ -1580,16 +1752,18 @@ def render_browser_html(
       return !!(stage && stage.moving && stage.moving.frozen);
     }}
 
-    // The <video> handlers a moving clip carries (moved to a replacement).
+    // The <video> handlers a moving file carries (moved to a replacement).
     const MOVING_VIDEO_HANDLERS = ["onloadedmetadata", "onloadeddata", "onended", "onerror", "onseeked"];
 
-    // The music's override turned on while a clip that has played with
-    // sound is on screen: only a new element frees Chromium's audio sink
-    // (see recreateMutedVideo). Done at rest only (a play in flight, muted
-    // now, finishes first), and without a jump: the new element loads the
-    // same clip on its first frame UNDER the old one, which stays on top
-    // showing that same frame until the new one has it; then the old one
-    // goes. The handlers, timers and resting state carry on unchanged.
+    // Replaces the stage's element with a new one, at rest only (a play in
+    // flight finishes first). Two reasons: the music's override turned on
+    // while a file that has played with sound is on screen (only a new
+    // element frees Chromium's audio sink; see recreateMutedVideo), or the
+    // item's file changed (m.reloadTo: a clip added or removed). Without a
+    // jump: the new element loads its file on time 0 (a still frame) UNDER
+    // the old one, which stays on top showing the same still until the new
+    // one has painted; then the old one goes. The handlers, timers and
+    // resting state carry on unchanged.
     function movingSwap(m) {{
       const stage = m.stage;
       if (stage.moving !== m || m.swapping) return;
@@ -1599,8 +1773,12 @@ def render_browser_html(
       }}
       m.swapPending = false;
       const old = stage.video;
-      const src = old.currentSrc || old.src || "";
-      if (!src || !old.parentNode) return;
+      const target = m.reloadTo;
+      const src = target ? target.clip : (old.currentSrc || old.src || "");
+      if (!src || !old.parentNode) {{
+        m.reloadTo = null;
+        return;
+      }}
       m.swapping = true;
       const fresh = document.createElement("video");
       fresh.id = old.id;
@@ -1617,6 +1795,7 @@ def render_browser_html(
       fresh.dataset.desiredVolume = "0";
       let guard = null;
       const drop = () => {{
+        fresh.onloadedmetadata = null;
         fresh.onloadeddata = null;
         fresh.onerror = null;
         try {{ fresh.pause(); }} catch (_) {{}}
@@ -1631,10 +1810,12 @@ def render_browser_html(
         m.swapping = false;
         m.swapAbort = null;
         if (guard) window.clearTimeout(guard);
+        if (m.reloadTo === target) m.reloadTo = null;
         if (!ok || stage.moving !== m || stage.video !== old) {{
-          // Not in time (or the item left): keep the old element, muted.
+          // Not in time (or the item left): keep the old element and file.
           drop();
         }} else {{
+          fresh.onloadedmetadata = null;
           fresh.onloadeddata = null;
           fresh.onerror = null;
           for (const name of MOVING_VIDEO_HANDLERS) {{
@@ -1642,6 +1823,11 @@ def render_browser_html(
             old[name] = null;
           }}
           stage.video = fresh;
+          if (target) {{
+            m.clip = target.clip;
+            m.segments = target.segments;
+            m.nextSegment = null;
+          }}
           try {{ old.pause(); }} catch (_) {{}}
           old.removeAttribute("src");
           try {{ old.load(); }} catch (_) {{}}
@@ -1650,13 +1836,20 @@ def render_browser_html(
           }}
           try {{ audioVis.swapVideo(old, fresh); }} catch (_) {{}}
         }}
-        if (stage.moving === m && m.playWhenSettled) {{
+        if (stage.moving !== m) return;
+        if (m.reloadTo) {{
+          // A newer file arrived meanwhile.
+          movingSwap(m);
+        }} else if (m.playWhenSettled) {{
           m.playWhenSettled = false;
           movingPlay(m);
         }}
       }};
       m.swapAbort = () => done(false);
       guard = window.setTimeout(() => done(false), 7000);
+      fresh.onloadedmetadata = () => {{
+        fitMedia(fresh, fresh.videoWidth || 1, fresh.videoHeight || 1, "contain");
+      }};
       fresh.onloadeddata = () => {{
         window.requestAnimationFrame(() => window.requestAnimationFrame(() => done(true)));
       }};
@@ -1666,18 +1859,22 @@ def render_browser_html(
       fresh.currentTime = 0;
     }}
 
-    // Puts the prepared clip on the stage's <video>, muted, not looping,
-    // paused on its first frame. The promise settles once that frame is
-    // decoded and has had two frames to reach the screen, so the
+    // Puts the prepared file on the stage's <video>, muted, not looping,
+    // paused at time 0 (a still frame). The promise settles once that frame
+    // is decoded and has had two frames to reach the screen, so the
     // cross-fade shows it; on an error or after DECODE_WAIT_MS this showing
     // falls back to the plain still (fallback()), quietly.
     function prepareMoving(stage, item, fallbackToStill) {{
       const v = stage.video;
+      const spec = movingSpecOf(item);
       const m = {{
-        stage, item, clip: movingClipOf(item), gap: MOVING_DEFAULT_GAP_S, random: true, sound: false,
+        stage, item, clip: spec.clip, segments: movingSegmentsOf(spec),
+        gap: MOVING_DEFAULT_GAP_S, random: true, shuffle: true, sound: false,
         timer: null, waitMs: null, dueAt: 0, shown: false, left: false, frozen: false,
-        playing: false, seeking: false, seekTimer: null, soundRefused: false, playWhenSettled: false,
-        swapPending: false, swapping: false, swapAbort: null, broken: false, plays: 0,
+        playing: false, playingSegment: null, nextSegment: null,
+        seeking: false, seekTimer: null, watchHandle: null, watchToken: 0, guard: null,
+        soundRefused: false, playWhenSettled: false,
+        swapPending: false, swapping: false, swapAbort: null, reloadTo: null, broken: false, plays: 0,
       }};
       movingAdopt(m, item);
       stage.moving = m;
@@ -1732,6 +1929,7 @@ def render_browser_html(
           // more plays this showing. No error on screen.
           m.broken = true;
           m.playing = false;
+          movingStopWatch(m);
           if (m.timer) {{
             window.clearTimeout(m.timer);
             m.timer = null;
@@ -2707,8 +2905,9 @@ def render_browser_html(
       if (lastPaintedSrc !== first.src) {{
         return false;
       }}
-      // A moving picture whose clip appeared, changed or went is repainted.
-      if (movingClipOf(onScreen) !== movingClipOf(first) || lastPaintedClip !== movingClipOf(first)) {{
+      // A picture whose moving version appeared or went is repainted (a new
+      // file for one that stays moving reloads at rest instead).
+      if (!!movingClipOf(onScreen) !== !!movingClipOf(first) || !!lastPaintedClip !== !!movingClipOf(first)) {{
         return false;
       }}
       const stage = getActiveStage();
@@ -2912,9 +3111,10 @@ def render_browser_html(
       // swap or a peek can resolve back to what's already showing, and a
       // needless cross-fade of the same file reads as a flicker.
       // renderItem records lastPaintedSrc + preloads the next slot.
-      // A moving picture whose clip appeared or changed repaints too; one
-      // that stays carries on, with the new row's settings.
-      if (nextSrc !== lastPaintedSrc || movingClipOf(item) !== lastPaintedClip) {{
+      // A picture whose moving version appeared or went repaints too; one
+      // that stays moving carries on, with the new row's settings (a new
+      // file reloads at rest; see movingAdoptOnScreen).
+      if (nextSrc !== lastPaintedSrc || !!movingClipOf(item) !== !!lastPaintedClip) {{
         renderItem(item, activeState, Number(activeState.interval) || 5.0);
       }} else {{
         movingAdoptOnScreen(item);
