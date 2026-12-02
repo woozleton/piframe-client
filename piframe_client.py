@@ -292,9 +292,20 @@ SPRITE_FX = 1
 # (each video muted and looping for a picture's turn, clock-synced or not)
 # or "once" (each plays to its end, free-running). The manager sends a video
 # in a slideshow only to frames that list it.
-CLIENT_FEATURES = ("grow_row", "slide_video")
+# "moving_picture": a slideshow may carry `moving`, a picture's prepared clip
+# (a short video whose first and last frames are the picture) with how often
+# it plays (`gap`, `random`) and whether it is heard (`sound`). The picture
+# rests on the clip's first frame and now and then plays it once, timed like
+# a picture. The manager sends `moving` only to frames that list it.
+CLIENT_FEATURES = ("grow_row", "slide_video", "moving_picture")
 # The slideshow's `video_mode` values; anything else counts as absent.
 SLIDESHOW_VIDEO_MODES = ("loop", "once")
+# A moving picture's `gap`: 0 (plays again right after it ends), "turn" (once
+# each time it is shown), or seconds between plays (MOVING_GAP_MIN_S to
+# MOVING_GAP_MAX_S). Missing or anything else: MOVING_GAP_DEFAULT_S.
+MOVING_GAP_DEFAULT_S = 60
+MOVING_GAP_MIN_S = 3
+MOVING_GAP_MAX_S = 3600
 _SPRITE_WEB_HOST_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789.-")
 
 
@@ -1553,6 +1564,27 @@ class BrowserController:
             "is_audio": ext in AUDIO_EXTENSIONS,
         }
 
+    def _make_slide_item(self, path_str: str, moving: Optional[Dict[str, Dict[str, Any]]]) -> Dict[str, Any]:
+        """_make_item, plus a picture's moving version when the slideshow
+        carries one for it (`moving`: normalized picture path -> {"clip":
+        normalized clip path, "gap", "random", "sound"}). The item stays a
+        picture: its kind and its src (the still, the page's fallback) are
+        unchanged; `moving.clip` is the prepared clip's file URI."""
+        item = self._make_item(path_str)
+        spec = (moving or {}).get(path_str)
+        if spec and item["kind"] == "image":
+            try:
+                clip_src = _media_file_src(spec["clip"])
+            except ValueError:
+                return item
+            item["moving"] = {
+                "clip": clip_src,
+                "gap": spec["gap"],
+                "random": spec["random"],
+                "sound": spec["sound"],
+            }
+        return item
+
     def _write_state(self) -> None:
         tmp_path = BROWSER_STATE_FILE.with_suffix(".tmp")
         with tmp_path.open("w", encoding="utf-8") as handle:
@@ -1595,6 +1627,7 @@ class BrowserController:
         idle_media: str,
         sync: Optional[Dict[str, Any]] = None,
         video_mode: Optional[str] = None,
+        moving: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> bool:
         if not self._ensure_running():
             _log(
@@ -1629,7 +1662,7 @@ class BrowserController:
                 {
                     "mode": mode,
                     "playlist_name": playlist_name,
-                    "items": [self._make_item(item) for item in items],
+                    "items": [self._make_slide_item(item, moving) for item in items],
                     "repeat": repeat,
                     "loop": loop,
                     "interval": max(float(interval), BROWSER_MIN_ITEM_DURATION),
@@ -1740,6 +1773,7 @@ class BrowserController:
         sync: Optional[Dict[str, Any]] = None,
         playlist_name: str = "",
         video_mode: Optional[str] = None,
+        moving: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> bool:
         if not items:
             return False
@@ -1763,6 +1797,7 @@ class BrowserController:
             idle_media=self._pick_existing_idle_media(_default_idle_media()),
             sync=sync,
             video_mode=video_mode,
+            moving=moving,
         ):
             return False
         self.slideshow_active = True
@@ -2773,6 +2808,13 @@ class _BrowserEventHandler(BaseHTTPRequestHandler):
                 )
             except OSError as exc:
                 _log("maintenance_console_spawn_failed", error=str(exc))
+        elif kind == "moving_picture":
+            # A moving picture's play with sound was refused (Chromium's
+            # autoplay rules); the page played it muted instead. Sent once.
+            _log(
+                "moving_picture_sound_refused",
+                detail=str(payload.get("detail") or "")[:200],
+            )
         elif kind == "slideshow_sync":
             # Browser dropped a malformed clock-sync object and fell back
             # to the free-running slideshow; surface why in journalctl
@@ -2822,6 +2864,9 @@ class PiFrameClient:
         # The active slideshow's video_mode ("loop" / "once" / None), so a
         # re-send that changes only the mode is applied, not skipped.
         self.current_video_mode: Optional[str] = None
+        # The active slideshow's moving pictures (see _extract_moving), so a
+        # re-send that changes only a pairing or its settings is applied.
+        self.current_moving: Dict[str, Dict[str, Any]] = {}
         # Mural (clock-slaved single video) descriptor
         # ({"mode": "clock_video", "epoch": s, "duration": s,
         # "latency_ms": n}) or None. Set by _handle_sync_video, cleared
@@ -3449,9 +3494,69 @@ class PiFrameClient:
         _log("slideshow_video_mode_ignored", video_mode=str(raw)[:40])
         return None
 
+    @staticmethod
+    def _moving_gap(raw: Any) -> Any:
+        """A moving picture's `gap`: 0, "turn", or seconds between plays;
+        anything else is MOVING_GAP_DEFAULT_S."""
+        if raw == "turn":
+            return "turn"
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return MOVING_GAP_DEFAULT_S
+        if raw == 0:
+            return 0
+        if MOVING_GAP_MIN_S <= raw <= MOVING_GAP_MAX_S:
+            return int(raw) if float(raw).is_integer() else float(raw)
+        return MOVING_GAP_DEFAULT_S
+
+    @classmethod
+    def _extract_moving(
+        cls, data: Dict[str, Any], params: Dict[str, Any], raw_images: Any
+    ) -> Dict[str, Dict[str, Any]]:
+        """The slideshow's `moving`: an entry of `images` (exactly as sent)
+        -> its prepared clip and settings, re-keyed by the normalized picture
+        path, the clip path normalized like any media path. Each value is
+        {"clip": path, "gap": 0 | seconds | "turn", "random": bool, "sound":
+        bool}; a bare string is that clip with the defaults (gap 60, random
+        on, sound off), a missing or bad setting its default. Keys not in
+        `images` and values with no clip are dropped; a `moving` that is not
+        an object counts as absent."""
+        raw = params.get("moving", data.get("moving"))
+        if raw is None:
+            return {}
+        if not isinstance(raw, dict):
+            _log("slideshow_moving_ignored", reason="not_dict")
+            return {}
+        sent = set()
+        if isinstance(raw_images, list):
+            sent = {entry for entry in raw_images if isinstance(entry, str) and entry}
+        moving: Dict[str, Dict[str, Any]] = {}
+        dropped = 0
+        for key, value in raw.items():
+            if not isinstance(key, str) or key not in sent:
+                dropped += 1
+                continue
+            if isinstance(value, str):
+                value = {"clip": value}
+            clip = value.get("clip") if isinstance(value, dict) else None
+            if not isinstance(clip, str) or not clip.strip():
+                dropped += 1
+                continue
+            random_flag = value.get("random", True)
+            sound_flag = value.get("sound", False)
+            moving[_normalize_media_url(key)] = {
+                "clip": _normalize_media_url(clip),
+                "gap": cls._moving_gap(value.get("gap", MOVING_GAP_DEFAULT_S)),
+                "random": random_flag if isinstance(random_flag, bool) else True,
+                "sound": sound_flag if isinstance(sound_flag, bool) else False,
+            }
+        if dropped:
+            _log("slideshow_moving_ignored", reason="entries", count=dropped)
+        return moving
+
     def _handle_slideshow(self, data: Dict[str, Any], params: Dict[str, Any]) -> None:
         playlist_name, playlist_id = self._playlist_context(data, params)
         images = self._normalized_items(params.get("images"), data.get("images"))
+        moving = self._extract_moving(data, params, params.get("images") or data.get("images"))
         interval_raw = params.get("interval", data.get("interval", 5))
         shuffle_flag = _coerce_bool(
             params.get("shuffle", data.get("shuffle", False)), default=False
@@ -3470,6 +3575,7 @@ class PiFrameClient:
             shuffle=shuffle_flag,
             sync=bool(sync),
             video_mode=video_mode or "",
+            moving=len(moving),
             playlist_id=playlist_id or "",
         )
         try:
@@ -3495,6 +3601,7 @@ class PiFrameClient:
             and playlist_id == prev_playlist_id
             and sync == self.current_sync
             and video_mode == prev_video_mode
+            and moving == self.current_moving
         ):
             return
         if images and self.renderer.play_slideshow(
@@ -3504,6 +3611,7 @@ class PiFrameClient:
             sync=sync,
             playlist_name=playlist_name,
             video_mode=video_mode,
+            moving=moving,
         ):
             self.current_slideshow = list(self.renderer.slideshow_images) or images
             self.current_video = ""
@@ -3512,6 +3620,7 @@ class PiFrameClient:
             self.current_shuffle = shuffle_flag
             self.current_sync = sync
             self.current_video_mode = video_mode
+            self.current_moving = moving
             # Starting a slideshow leaves mural mode; drop the mural mirror
             # (the renderer state now carries the slideshow clock sync, not
             # the clock_video one).
@@ -3523,7 +3632,10 @@ class PiFrameClient:
             # reported index, and the paused flag so the manager doesn't
             # blink to "restarted" every lap; the browser recomputes the
             # on-screen slide from the wall clock and re-reports the index
-            # itself (and keeps a pause; see isSameSyncPlaylist).
+            # itself (and keeps a pause; see isSameSyncPlaylist). A changed
+            # `moving` alone is still the same show: the page swaps that row
+            # in place too (a pairing that appears or changes repaints only
+            # its own picture; a setting applies to the next wait).
             is_sync_resend = (
                 bool(sync)
                 and bool(prev_sync)

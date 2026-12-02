@@ -16,7 +16,7 @@ import piframe_client  # noqa: E402
 
 
 def test_the_features_are_one_constant():
-    assert piframe_client.CLIENT_FEATURES == ("grow_row", "slide_video")
+    assert piframe_client.CLIENT_FEATURES == ("grow_row", "slide_video", "moving_picture")
 
 
 def test_register_says_it(monkeypatch):
@@ -29,7 +29,7 @@ def test_register_says_it(monkeypatch):
         renderer=SimpleNamespace(set_banner=lambda message: None, is_running=True),
     )
     piframe_client.PiFrameClient.on_open(client, SimpleNamespace(send=sent.append))
-    assert json.loads(sent[0])["features"] == ["grow_row", "slide_video"]
+    assert json.loads(sent[0])["features"] == ["grow_row", "slide_video", "moving_picture"]
 
 
 def test_the_status_loop_sends_it():

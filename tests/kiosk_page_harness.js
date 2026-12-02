@@ -30,7 +30,7 @@ class FakeEl {
     this.dataset = {};
     this.textContent = "";
     this.innerHTML = "";
-    this.parentNode = { replaceChild() {} };
+    this.parentNode = { replaceChild() {}, insertBefore() {}, removeChild() {} };
     // media
     this._src = "";
     this.srcSets = 0;
@@ -43,6 +43,7 @@ class FakeEl {
     this.volume = 1;
     this.videoWidth = 1920;
     this.videoHeight = 1080;
+    this.duration = NaN;
     // image
     this.complete = false;
     this.naturalWidth = 0;
@@ -90,6 +91,8 @@ function addTimer(fn, ms, repeat) {
 
 let state = null;
 const events = [];
+// Animation frames wait until the test paints (paint()).
+let frameQueue = [];
 
 const sandbox = {
   console,
@@ -104,7 +107,7 @@ const sandbox = {
   clearInterval: (id) => timers.delete(id),
   // The page's monotonic clock follows the fake timers too.
   performance: { now: () => now },
-  requestAnimationFrame: () => 0,
+  requestAnimationFrame: (fn) => { frameQueue.push(fn); return frameQueue.length; },
   cancelAnimationFrame: () => {},
   addEventListener() {},
   Image: FakeEl,
@@ -165,6 +168,26 @@ Object.assign(sandbox, {
     video.readyState = 4;
     if (video.onloadeddata) video.onloadeddata();
     await flush();
+  },
+  // Run the animation frames asked for so far (and those they ask for), a
+  // few deep: the screen painting.
+  paint: async () => {
+    for (let depth = 0; depth < 4 && frameQueue.length; depth++) {
+      const due = frameQueue;
+      frameQueue = [];
+      due.forEach((fn) => fn(now));
+      await flush();
+    }
+  },
+  // A moving picture's prepared clip: metadata (its length), then its first
+  // frame decoded and painted.
+  loadClip: async (video, seconds) => {
+    video.duration = seconds;
+    if (video.onloadedmetadata) video.onloadedmetadata();
+    video.readyState = 4;
+    if (video.onloadeddata) video.onloadeddata();
+    await flush();
+    await sandbox.paint();
   },
 });
 

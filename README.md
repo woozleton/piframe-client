@@ -190,6 +190,54 @@ A change of `video_mode` for the same list is applied; an unchanged
 re-send still swaps in place. The frame lists `slide_video` in `features`
 when it can do this; the manager sends videos in a slideshow only then.
 
+### Moving pictures
+
+A picture in a slideshow may have a moving version: the manager's
+prepared clip, a short video whose first and last frames are the picture
+itself. The optional `moving` maps an entry of `images` (exactly as sent)
+to that clip and how it plays:
+
+```json
+{ "images": ["/mnt/nas/portraits/a.jpg", "/mnt/nas/portraits/b.jpg"],
+  "interval": 60.0,
+  "moving": { "/mnt/nas/portraits/a.jpg":
+    { "clip": "/mnt/nas/_moving/a.mp4", "gap": 60, "random": true, "sound": false } } }
+```
+
+The picture is still a picture: it takes a picture's turn (its clock slot
+with `sync`, else `interval`), and ending a play never moves the list.
+While it rests the frame shows the clip paused on its first frame (never
+the separate still, whose pixels differ slightly from a video frame),
+cross-faded in only once that frame is decoded. Now and then it plays the
+clip once and goes back to the first frame, paused; the last frame is the
+first, so neither end shows a seam. How often is `gap`:
+
+- seconds: with `random` off, every wait is exactly `gap`; on, the first
+  wait is between 0.3 and 1 times `gap` (at least 3 s), each later one
+  between 0.5 and 1.5 times
+- `0` (Always): it plays 1 s after it shows, then 0.5 s after each end
+- `"turn"` (Once a turn): one play each time it is shown, between 3 s in
+  and the turn's end less the clip less 3 s (`random` off: the middle)
+
+The first wait runs from the moment it shows, the rest from the end of the
+previous play, and only while not paused. A play starts only with the
+clip's length plus 3 s of the turn left. Pause freezes a play and the
+waits; next / previous, a lap row and a list that carries on with it treat
+it as a picture (the same picture staying on screen keeps its clip and
+its timers; a new `gap`, `random` or `sound` applies from the next wait or
+play). The clip is muted at rest. With `sound` on, a play is heard as any
+video on the frame would be (the frame's mute and volume, the music's
+`mute_visual`), and is muted again at its end; if Chromium refuses the
+sound, it plays muted (logged once as `moving_picture_sound_refused`). A
+clip that fails or shows no frame within 1.5 s gives that showing the
+plain still, with nothing on screen.
+
+A missing or bad `gap` counts as 60, `random` as on, `sound` as off; a
+bare string is a clip with those. Keys not in `images` are dropped. A new
+pairing or setting for the same list is applied; an unchanged re-send
+still swaps in place. The frame lists `moving_picture` in `features` when
+it can do this; the manager sends `moving` only then.
+
 ## Mural / Clock-Synced Video
 
 The `sync_video` command plays one looping video slaved to the same NTP
@@ -910,7 +958,8 @@ Heartbeat fields the server cares about:
   in `register`: `grow_row` (a longer synced row for the same playlist
   swaps in place; see the clock-synced slideshow above) and `slide_video`
   (a slideshow may hold videos and carry `video_mode`; see
-  [Videos in a slideshow](#videos-in-a-slideshow))
+  [Videos in a slideshow](#videos-in-a-slideshow)) and `moving_picture`
+  (a slideshow may carry `moving`; see [Moving pictures](#moving-pictures))
 - `last_update` - whatever the marker contained, echoed every tick
   until the server's TTL clears the result UI-side
 
@@ -1335,7 +1384,10 @@ element frees Chromium's audio sink). The new element carries on as the
 old one would have: it advances the list at its end, and fails over and
 is watched the same way. A looping slideshow video (`video_mode:
 "loop"`) is left alone, since it has been silent all along, unless its
-element played another video with sound earlier.
+element played another video with sound earlier. A moving picture's clip
+(see [Moving pictures](#moving-pictures)) is replaced only if it has
+played with sound, and only at rest: the new element loads the same
+first frame under the old one, which goes once the new one has it.
 
 ### Chromium sink-input drift correction
 

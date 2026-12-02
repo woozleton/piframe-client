@@ -1151,3 +1151,488 @@ report({reused, swapped, next: activeIndex, c: stages[activeStageIndex].image ==
         "swapped": {"swapped": True, "muted": True, "loop": True, "src": "file:///media/w.mp4"},
         "next": 2, "c": True,
     }]
+
+
+# ---------------------------------------------------------------- Moving pictures (item.moving)
+#
+# "m.jpg" is a picture whose prepared clip is "m.mp4". The frame is not muted
+# and its volume is up, so a silent clip is silent because of its setting.
+
+def moving(names, *, gap=60, random=True, sound=False, interval=600.0, clock=False, clip="m.mp4") -> dict:
+    row = mixed(names, interval=interval, clock=clock)
+    for it in row["items"]:
+        if it["label"] == "m.jpg":
+            it["moving"] = {"clip": f"file:///media/{clip}", "gap": gap, "random": random, "sound": sound}
+    return row
+
+
+MOVING_PRELUDE = VIDEO_PRELUDE + """
+const shown = () => stages[activeStageIndex];
+const look = (v) => ({playing: !v.paused, muted: v.muted, volume: v.volume, t: v.currentTime});
+// A play reaching its end: Chromium fires ended, then the seek back lands.
+const finish = async (v) => { v.currentTime = v.duration; v.onended(); await flush(); };
+const landed = async (v) => { if (v.onseeked) v.onseeked(); await flush(); };
+"""
+
+
+def test_a_moving_picture_rests_on_the_clips_first_frame_and_fades_in_only_once_it_is_painted(tmp_path):
+    out = run_page(tmp_path, scenario(MOVING_PRELUDE + """
+await setState(s);
+const v = vid("m.mp4");
+const prepared = {display: v.style.display, muted: v.muted, volume: v.volume, loop: v.loop, paused: v.paused,
+                  t: v.currentTime, still: !!img("m.jpg")};
+v.duration = 6;
+v.onloadedmetadata();
+v.readyState = 4;
+v.onloadeddata();
+await flush();
+const decoded = shown().video === v;      // decoded, not yet painted: no fade
+await paint();
+report({prepared, decoded, painted: shown().video === v, ready: v.classList.contains("ready"),
+        rest: look(v), imgShown: shown().image.style.display, loop: v.loop, index: activeIndex,
+        banner: banner()});
+""", s=moving(["m.jpg", "b.jpg"])))
+    assert out == [{
+        "prepared": {"display": "block", "muted": True, "volume": 0, "loop": False, "paused": True, "t": 0,
+                     "still": False},
+        "decoded": False, "painted": True, "ready": True,
+        "rest": {"playing": False, "muted": True, "volume": 0, "t": 0},
+        "imgShown": "none", "loop": False, "index": 0, "banner": "",
+    }]
+
+
+@pytest.mark.parametrize("how", ["error", "timeout"])
+def test_a_clip_that_fails_or_is_late_shows_the_plain_still_quietly(tmp_path, how):
+    fail = "vid('m.mp4').onerror(); await flush();" if how == "error" else "await advance(1500);"
+    out = run_page(tmp_path, scenario(MOVING_PRELUDE + """
+await setState(s);
+const v = vid("m.mp4");
+""" + fail + """
+const still = img("m.jpg");
+const waiting = shown().image === still;
+await loadImage(still, true);
+await advance(100000);
+report({waiting, active: shown().image === still, video: v.style.display, src: v.src, moving: shown().moving,
+        banner: banner(), errorOsd: errorOsd(), index: activeIndex, failed: failedSrcs.size});
+await advance(500000);                    // the turn ends as for any picture
+report({index: activeIndex});
+""", s=moving(["m.jpg", "b.jpg"])))
+    assert out == [
+        {"waiting": False, "active": True, "video": "none", "src": "", "moving": None, "banner": "",
+         "errorOsd": False, "index": 0, "failed": 0},
+        {"index": 1},
+    ]
+
+
+@pytest.mark.parametrize("rnd,first,later", [(0, 18000, 30000), (1, 60000, 90000)])
+def test_a_random_gap_waits_0_3_to_1_times_it_first_then_0_5_to_1_5_times(tmp_path, rnd, first, later):
+    out = run_page(tmp_path, scenario(MOVING_PRELUDE + f"""
+Math.random = () => {rnd};
+""" + """
+await setState(s);
+const v = vid("m.mp4");
+await loadClip(v, 6);
+await advance(first - 1);
+const early = look(v);
+await advance(1);
+const on = look(v);
+await advance(6000);
+await finish(v);
+const back = look(v);
+await landed(v);
+await advance(later - 1);
+const resting = !v.paused;
+await advance(1);
+report({early, on, back, resting, again: !v.paused, index: activeIndex, src: v.src});
+""", s=moving(["m.jpg", "b.jpg"]), first=first, later=later))
+    assert out == [{
+        "early": {"playing": False, "muted": True, "volume": 0, "t": 0},
+        "on": {"playing": True, "muted": True, "volume": 0, "t": 0},
+        "back": {"playing": False, "muted": True, "volume": 0, "t": 0},
+        "resting": False, "again": True, "index": 0, "src": "file:///media/m.mp4",
+    }]
+
+
+def test_a_fixed_gap_waits_exactly_the_gap(tmp_path):
+    out = run_page(tmp_path, scenario(MOVING_PRELUDE + """
+Math.random = () => { throw new Error("no randomness with random off"); };
+await setState(s);
+const v = vid("m.mp4");
+await loadClip(v, 6);
+await advance(19999);
+const early = !v.paused;
+await advance(1);
+const on = !v.paused;
+await advance(6000);
+await finish(v);
+await landed(v);
+await advance(19999);
+const resting = !v.paused;
+await advance(1);
+report({early, on, resting, again: !v.paused});
+""", s=moving(["m.jpg", "b.jpg"], gap=20, random=False)))
+    assert out == [{"early": False, "on": True, "resting": False, "again": True}]
+
+
+def test_always_plays_after_1_s_then_half_a_second_after_each_end_once_back_on_the_first_frame(tmp_path):
+    out = run_page(tmp_path, scenario(MOVING_PRELUDE + """
+await setState(s);
+const v = vid("m.mp4");
+await loadClip(v, 6);
+await advance(999);
+const early = !v.paused;
+await advance(1);
+const on = !v.paused;
+await advance(6000);
+await finish(v);
+await advance(500);                       // the seek back has not landed: wait for it
+const seeking = !v.paused;
+await landed(v);
+const after = !v.paused;
+await advance(6000);
+await finish(v);
+await landed(v);
+await advance(499);
+const resting = !v.paused;
+await advance(1);
+report({early, on, seeking, after, resting, again: !v.paused});
+""", s=moving(["m.jpg", "b.jpg"], gap=0)))
+    assert out == [{"early": False, "on": True, "seeking": False, "after": True, "resting": False, "again": True}]
+
+
+@pytest.mark.parametrize("rnd,at", [(None, 9500), (0.25, 6250)])
+def test_once_a_turn_plays_once_between_3_s_and_the_turn_less_the_clip_less_3_s(tmp_path, rnd, at):
+    # A 25 s clock slot and a 6 s clip: between 3 s and 16 s in; random off,
+    # the middle (9.5 s).
+    seed = "" if rnd is None else f"Math.random = () => {rnd};"
+    out = run_page(tmp_path, scenario(MOVING_PRELUDE + seed + """
+await setState(s);
+const v = vid("m.mp4");
+await loadClip(v, 6);
+await advance(at - 1);
+const early = !v.paused;
+await advance(1);
+const on = !v.paused;
+await advance(6000);
+await finish(v);
+await landed(v);
+await advance(24999 - at - 6000);
+const plays = shown().moving.plays;
+const once = !v.paused;
+await advance(1);
+await loadImage(img("b.jpg"), true);
+report({early, on, plays, once, index: activeIndex});
+""", s=moving(["m.jpg", "b.jpg"], gap="turn", random=rnd is not None, interval=25.0, clock=True), at=at))
+    assert out == [{"early": False, "on": True, "plays": 1, "once": False, "index": 1}]
+
+
+@pytest.mark.parametrize("gap,interval", [("turn", 8.0), (20, 25.0)])
+def test_no_play_when_too_little_of_the_turn_remains(tmp_path, gap, interval):
+    # "turn" in an 8 s slot with a 6 s clip has no room; a 20 s gap in a 25 s
+    # slot would start with 5 s left, less than the clip plus 3 s.
+    out = run_page(tmp_path, scenario(MOVING_PRELUDE + """
+await setState(s);
+const v = vid("m.mp4");
+await loadClip(v, 6);
+let played = false;
+for (let t = 0; t < s.interval * 1000 - 250; t += 250) {
+  await advance(250);
+  if (!v.paused) played = true;
+}
+await advance(250);
+await loadImage(img("b.jpg"), true);
+report({played, index: activeIndex, b: shown().image === img("b.jpg")});
+""", s=moving(["m.jpg", "b.jpg"], gap=gap, random=False, interval=interval, clock=True)))
+    assert out == [{"played": False, "index": 1, "b": True}]
+
+
+def test_the_clock_flips_on_time_with_a_play_in_progress(tmp_path):
+    out = run_page(tmp_path, scenario(MOVING_PRELUDE + """
+await setState(s);
+const v = vid("m.mp4");
+await loadClip(v, 6);
+const m = shown().moving;
+await advance(1000);
+const on = !v.paused;                     // 9 s left: just enough
+await advance(8999);                      // this play never reports its end
+const held = activeIndex;
+await advance(1);
+await loadImage(img("b.jpg"), true);
+report({on, held, index: activeIndex, b: shown().image === img("b.jpg"), left: m.left, timer: m.timer});
+await advance(1000);                      // the old stage is reset after the cross-fade
+report({freed: v.src, moving: stages.some((st) => st.moving)});
+""", s=moving(["m.jpg", "b.jpg"], gap=0, interval=10.0, clock=True)))
+    assert out == [
+        {"on": True, "held": 0, "index": 1, "b": True, "left": True, "timer": None},
+        {"freed": "", "moving": False},
+    ]
+
+
+def test_pause_freezes_a_wait_and_resume_carries_it_on(tmp_path):
+    out = run_page(tmp_path, scenario(MOVING_PRELUDE + """
+await setState(s);
+const v = vid("m.mp4");
+await loadClip(v, 6);
+await advance(10000);
+applyControl({action: "pause", token: 1});
+const paused = last("pause_state").paused;
+await advance(100000);
+const still = {playing: !v.paused, index: activeIndex};
+applyControl({action: "pause", token: 2});
+await flush();
+const resumed = last("pause_state").paused;
+await advance(9999);
+const early = !v.paused;
+await advance(1);
+report({paused, still, resumed, early, on: !v.paused});
+""", s=moving(["m.jpg", "b.jpg"], gap=20, random=False)))
+    assert out == [{"paused": True, "still": {"playing": False, "index": 0}, "resumed": False, "early": False,
+                    "on": True}]
+
+
+def test_pause_freezes_a_play_on_the_clock_and_resume_carries_it_on(tmp_path):
+    out = run_page(tmp_path, scenario(MOVING_PRELUDE + """
+await setState(s);
+const v = vid("m.mp4");
+await loadClip(v, 6);
+await advance(21000);                     // playing since 20 s
+v.currentTime = 1;
+applyControl({action: "pause", token: 1});
+const paused = {playing: !v.paused, sync: syncPaused};
+const t0 = renderToken;
+await advance(3000000);                   // past the slot's end: held
+const held = {playing: !v.paused, index: activeIndex, renders: renderToken - t0, t: v.currentTime};
+applyControl({action: "pause", token: 2});
+await flush();
+const resumed = {playing: !v.paused, index: activeIndex, renders: renderToken - t0, t: v.currentTime};
+report({paused, held, resumed});
+""", s=moving(["m.jpg", "b.jpg", "c.jpg", "d.jpg"], gap=20, random=False, interval=1000.0, clock=True)))
+    # Resume snaps to the clock slot: four 1000 s slots, 3021 s in is slot 3.
+    assert out == [{
+        "paused": {"playing": False, "sync": True},
+        "held": {"playing": False, "index": 0, "renders": 0, "t": 1},
+        "resumed": {"playing": False, "index": 3, "renders": 1, "t": 1},
+    }]
+
+
+def test_pause_freezes_a_play_and_resume_carries_it_on_in_the_same_slot(tmp_path):
+    out = run_page(tmp_path, scenario(MOVING_PRELUDE + """
+await setState(s);
+const v = vid("m.mp4");
+await loadClip(v, 6);
+await advance(21000);                     // playing since 20 s
+v.currentTime = 1;
+applyControl({action: "pause", token: 1});
+const paused = {playing: !v.paused, sync: syncPaused};
+const t0 = renderToken;
+await advance(100000);                    // still inside the 1000 s slot
+const held = {playing: !v.paused, index: activeIndex, t: v.currentTime};
+applyControl({action: "pause", token: 2});
+await flush();
+const resumed = {playing: !v.paused, index: activeIndex, renders: renderToken - t0, t: v.currentTime,
+                 sync: syncPaused};
+report({paused, held, resumed});
+""", s=moving(["m.jpg", "b.jpg", "c.jpg", "d.jpg"], gap=20, random=False, interval=1000.0, clock=True)))
+    assert out == [{
+        "paused": {"playing": False, "sync": True},
+        "held": {"playing": False, "index": 0, "t": 1},
+        "resumed": {"playing": True, "index": 0, "renders": 0, "t": 1, "sync": False},
+    }]
+
+
+def test_a_lap_resend_keeps_the_moving_picture_and_its_timers(tmp_path):
+    out = run_page(tmp_path, scenario(MOVING_PRELUDE + """
+await setState(row);
+const v = vid("m.mp4");
+await loadClip(v, 6);
+const m = shown().moving;
+await advance(10000);
+const t0 = renderToken, sets = v.srcSets;
+await setState(lap);
+await advance(9999);
+const early = !v.paused;
+await advance(1);
+report({renders: renderToken - t0, srcSets: v.srcSets - sets, same: shown().moving === m, early,
+        on: !v.paused, index: activeIndex});
+""", row=moving(["m.jpg", "b.jpg", "c.jpg", "d.jpg"], gap=20, random=False, interval=100.0, clock=True),
+        lap=moving(["m.jpg", "d.jpg", "c.jpg", "b.jpg"], gap=20, random=False, interval=100.0, clock=True)))
+    assert out == [{"renders": 0, "srcSets": 0, "same": True, "early": False, "on": True, "index": 0}]
+
+
+def test_a_pairing_added_for_the_picture_on_screen_is_applied(tmp_path):
+    out = run_page(tmp_path, scenario(MOVING_PRELUDE + """
+await setState(plain);
+await loadImage(img("m.jpg"), true);
+const before = {moving: shown().moving, still: shown().image === img("m.jpg")};
+await advance(5000);
+const t0 = renderToken;
+await setState(paired);
+const v = vid("m.mp4");
+await loadClip(v, 6);
+report({before, renders: renderToken - t0, clip: shown().video === v, index: activeIndex,
+        moving: !!shown().moving});
+""", plain=mixed(["m.jpg", "b.jpg", "c.jpg", "d.jpg"], interval=100.0, clock=True),
+        paired=moving(["m.jpg", "b.jpg", "c.jpg", "d.jpg"], interval=100.0, clock=True)))
+    assert out == [{"before": {"moving": None, "still": True}, "renders": 1, "clip": True, "index": 0,
+                    "moving": True}]
+
+
+def test_a_setting_change_for_the_picture_on_screen_applies_to_its_next_wait_in_place(tmp_path):
+    out = run_page(tmp_path, scenario(MOVING_PRELUDE + """
+await setState(row);
+const v = vid("m.mp4");
+await loadClip(v, 6);
+await advance(10000);
+const t0 = renderToken, sets = v.srcSets;
+await setState(changed);                  // gap 20 -> 50, sound on
+const kept = {renders: renderToken - t0, srcSets: v.srcSets - sets, gap: shown().moving.gap,
+              sound: shown().moving.sound};
+await advance(10000);                     // the wait already running is kept
+const on = look(v);
+await advance(6000);
+await finish(v);
+await landed(v);
+await advance(49999);
+const resting = !v.paused;
+await advance(1);
+report({kept, on, resting, again: !v.paused});
+""", row=moving(["m.jpg", "b.jpg", "c.jpg", "d.jpg"], gap=20, random=False, interval=1000.0, clock=True),
+        changed=moving(["m.jpg", "b.jpg", "c.jpg", "d.jpg"], gap=50, random=False, sound=True, interval=1000.0,
+                       clock=True)))
+    assert out == [{
+        "kept": {"renders": 0, "srcSets": 0, "gap": 50, "sound": True},
+        "on": {"playing": True, "muted": False, "volume": 0.8, "t": 0},
+        "resting": False, "again": True,
+    }]
+
+
+def test_a_clip_without_sound_stays_silent_and_unswapped_under_the_musics_override(tmp_path):
+    out = run_page(tmp_path, scenario(MOVING_PRELUDE + """
+await setState(s);
+const v = vid("m.mp4");
+await loadClip(v, 6);
+await setState({...s, muted: false, volume: 100});
+await advance(20000);
+const on = look(v);
+await setState({...s, video_mute_override: true});
+report({on, same: shown().video === v, muted: v.muted, playing: !v.paused,
+        heard: v.dataset.soundOpened === "true"});
+""", s=moving(["m.jpg", "b.jpg"], gap=20, random=False)))
+    assert out == [{"on": {"playing": True, "muted": True, "volume": 0, "t": 0}, "same": True, "muted": True,
+                    "playing": True, "heard": False}]
+
+
+def test_a_clip_with_sound_is_heard_only_while_it_plays(tmp_path):
+    out = run_page(tmp_path, scenario(MOVING_PRELUDE + """
+await setState(s);
+const v = vid("m.mp4");
+await loadClip(v, 6);
+const rest = look(v);
+await advance(20000);
+const on = look(v);
+await setState({...s, volume: 50});       // the frame's volume follows mid-play
+const softer = look(v);
+await advance(6000);
+await finish(v);
+const after = look(v);
+await landed(v);
+report({rest, on, softer, after, heard: v.dataset.soundOpened === "true"});
+""", s=moving(["m.jpg", "b.jpg"], gap=20, random=False, sound=True)))
+    assert out == [{
+        "rest": {"playing": False, "muted": True, "volume": 0, "t": 0},
+        "on": {"playing": True, "muted": False, "volume": 0.8, "t": 0},
+        "softer": {"playing": True, "muted": False, "volume": 0.5, "t": 0},
+        "after": {"playing": False, "muted": True, "volume": 0, "t": 0},
+        "heard": True,
+    }]
+
+
+@pytest.mark.parametrize("quiet", [{"muted": True}, {"video_mute_override": True}])
+def test_a_clip_with_sound_is_silent_when_the_frame_is_muted_or_the_music_replaces_video_sound(tmp_path, quiet):
+    out = run_page(tmp_path, scenario(MOVING_PRELUDE + """
+await setState(s);
+const v = vid("m.mp4");
+await loadClip(v, 6);
+await setState({...s, ...quiet});
+await advance(20000);
+report({on: look(v), same: shown().video === v, heard: v.dataset.soundOpened === "true"});
+""", s=moving(["m.jpg", "b.jpg"], gap=20, random=False, sound=True), quiet=quiet))
+    assert out == [{"on": {"playing": True, "muted": True, "volume": 0, "t": 0}, "same": True, "heard": False}]
+
+
+def test_the_musics_override_during_a_play_with_sound_mutes_it_and_swaps_it_at_rest(tmp_path):
+    out = run_page(tmp_path, scenario(MOVING_PRELUDE + """
+const made = [];
+const makeEl = document.createElement;
+document.createElement = (tag) => { const el = makeEl(tag); made.push(el); return el; };
+await setState(s);
+const v = vid("m.mp4");
+await loadClip(v, 6);
+const m = shown().moving;
+await advance(20000);
+const heard = {muted: v.muted, opened: v.dataset.soundOpened === "true"};
+const n0 = made.length;
+await setState({...s, video_mute_override: true});
+const during = {muted: v.muted, playing: !v.paused, same: shown().video === v, made: made.length - n0};
+await advance(6000);
+await finish(v);
+await landed(v);                          // at rest: the new element loads under the old one
+const fresh = made[made.length - 1];
+const loading = {made: made.length - n0, src: fresh.src, muted: fresh.muted, t: fresh.currentTime,
+                 still: shown().video === v};
+await loadVideo(fresh);
+const decoded = shown().video === v;      // the old one stays up until the new one is painted
+await paint();
+const swapped = {fresh: shown().video === fresh, ended: typeof fresh.onended, oldEnded: v.onended,
+                 oldSrc: v.src, same: shown().moving === m, display: fresh.style.display};
+fresh.duration = 6;
+await advance(20000);                     // the next play, on the new element, silent
+report({heard, during, loading, decoded, swapped, again: look(fresh)});
+""", s=moving(["m.jpg", "b.jpg"], gap=20, random=False, sound=True)))
+    assert out == [{
+        "heard": {"muted": False, "opened": True},
+        "during": {"muted": True, "playing": True, "same": True, "made": 0},
+        "loading": {"made": 1, "src": "file:///media/m.mp4", "muted": True, "t": 0, "still": True},
+        "decoded": True,
+        "swapped": {"fresh": True, "ended": "function", "oldEnded": None, "oldSrc": "", "same": True,
+                    "display": "block"},
+        "again": {"playing": True, "muted": True, "volume": 0, "t": 0},
+    }]
+
+
+def test_a_refused_play_with_sound_plays_muted_and_is_logged_once(tmp_path):
+    out = run_page(tmp_path, scenario(MOVING_PRELUDE + """
+await setState(s);
+const v = vid("m.mp4");
+v.play = function () {
+  if (!this.muted) return Promise.reject(new Error("NotAllowedError"));
+  this.paused = false;
+  return Promise.resolve();
+};
+await loadClip(v, 6);
+await advance(20000);
+const first = look(v);
+await advance(6000);
+await finish(v);
+await landed(v);
+await advance(20000);
+report({first, second: look(v), logged: events.filter((e) => e.type === "moving_picture").length});
+""", s=moving(["m.jpg", "b.jpg"], gap=20, random=False, sound=True)))
+    assert out == [{
+        "first": {"playing": True, "muted": True, "volume": 0, "t": 0},
+        "second": {"playing": True, "muted": True, "volume": 0, "t": 0},
+        "logged": 1,
+    }]
+
+
+def test_an_ordinary_picture_is_unchanged(tmp_path):
+    out = run_page(tmp_path, scenario(MOVING_PRELUDE + """
+await setState(s);
+await loadImage(img("a.jpg"), true);
+const a = {active: shown().image === img("a.jpg"), moving: shown().moving, video: shown().video.style.display,
+           clip: lastPaintedClip};
+await advance(10000);
+await loadImage(img("b.jpg"), true);
+report({a, index: activeIndex, b: shown().image === img("b.jpg")});
+""", s=moving(["a.jpg", "b.jpg"], interval=10.0)))
+    assert out == [{"a": {"active": True, "moving": None, "video": "none", "clip": None}, "index": 1, "b": True}]
