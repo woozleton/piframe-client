@@ -1675,15 +1675,22 @@ Tracked files:
 
 - `piframe_client.py`
 - `browser_renderer_template.py`
+- `audio_sync.py` (the shared-clock music math, a mirror of the server's)
+- `display_watch.py` (keeps the display's rotation and resolution)
+- `piframe_cec.py` (the TV's power over HDMI-CEC, its own service)
 - `update.sh`
-- `.gitattributes`
+- `frames.conf` (known boards and their names, read at first boot)
+- `.gitattributes`, `.gitignore`
 - `requirements.txt`
 - `scripts/bootstrap_pi.sh`
+- `scripts/piframe_firstboot.sh`
+- `scripts/piframe_netwatch.sh`
+- `scripts/asoundrc_for_hdmi.sh`
 - `scripts/test_webview.sh`
 - `vendor/butterchurn/` (the audio visualizer bundle)
 - `vendor/h264ify/` (the AV1-disable extension for webview mode)
-- `idle.jpg`, `idle.html`
-- `README.md`
+- `idle.html`
+- `README.md`, `CLAUDE.md`
 
 Ignored:
 
