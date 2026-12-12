@@ -477,6 +477,58 @@ know the mode and drops such an entity IN ISOLATION
 (`sprite_entity_invalid` / `motion_mode`), so the rest of the show plays
 on unchanged.
 
+A scripted entity (`motion.mode == "script"`) plays a timed run of beats
+ONCE instead of looping a route (a character that peeks in at an edge,
+sneaks to the middle, waves and leaps off):
+
+```json
+"motion": { "mode": "script",
+            "segments": [
+              { "t0": 1785300005.0, "t1": 1785300007.0,
+                "from": [-0.05, 0.6], "to": [0.3, 0.6],
+                "flip": false, "loop": true,
+                "sprite": { "kind": "image", "url": "/mnt/nas/_mural/sprites/sneak.png",
+                            "w": 200, "h": 300,
+                            "anim": { "frames": 8, "fps": 10, "cols": 4 } } },
+              { "t0": 1785300007.0, "t1": 1785300009.0,
+                "from": [0.3, 0.6], "to": [0.3, 0.6],
+                "flip": true, "loop": false,
+                "sprite": { "kind": "image", "url": "/mnt/nas/_mural/sprites/wave.png",
+                            "w": 200, "h": 300,
+                            "anim": { "frames": 6, "fps": 6 } } } ] }
+```
+
+- `segments` is 1 to 64 beats in time order: `t1 > t0` (epoch seconds),
+  and a beat never starts before the one before it ends (a gap between
+  two is allowed). `from` / `to` are the sprite's CENTER at `t0` and at
+  `t1` as fractions of the world, any finite number from -1 to 2 (a
+  creature may stand outside the world or half past a screen's edge);
+  `from == to` stands still. Each beat's `sprite` is an image sprite with
+  the same checks as an entity's own (`url`, `w`, `h`, `anim`), at most 12
+  different pictures in one script. `flip` and `loop` count only when
+  strictly `true`. The entity's own `sprite` is the first beat's, and its
+  `until` is the last `t1` plus 2
+- anything wrong in the beats drops that entity alone
+  (`sprite_entity_invalid`: `script_segments`, `script_segment`,
+  `script_times`, `script_point`, `script_sprite`, `script_urls`, or the
+  sprite's own reason with the beat's `segment` number); `phase_s` and
+  `fx` mean nothing on it and are left off
+- the kiosk places it on the same clock as every other creature
+  (`Date.now()/1000 + latency_ms/1000`): before the first `t0`, in a gap
+  and from the last `t1` on nothing is drawn; inside a beat the center is
+  the straight blend of `from` and `to` by `(t - t0) / (t1 - t0)`, the
+  picture is that beat's at its own `w` x `h`, mirrored when `flip`. The
+  cell is `floor((t - t0) * fps)` counted from the beat's own start: round
+  and round (`mod`) when `loop`, else played once and held on the last
+  (`seq` read the same way when there is one)
+- every beat's picture is asked for and decoded the moment the cast is
+  read, so each beat's first cell is on time (the manager sends the show
+  at least 5 s ahead); a picture that fails to load hides only its own
+  beats (Chromium keeps a failed load for as long as the page runs, so it
+  is not asked for again)
+- the status reports `"sprite_script": 1`; the manager sends a scripted
+  creature only to a frame that says so
+
 maps it with `scaleX = viewportWidth / window.w`,
 `scaleY = viewportHeight / window.h`, moves the element with
 `translate3d` (compositor path, no layout), and hides it while it does

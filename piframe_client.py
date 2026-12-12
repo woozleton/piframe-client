@@ -12,6 +12,7 @@ between specialized viewers.
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import math
 import os
@@ -29,7 +30,7 @@ from collections import deque
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlsplit
 
 import websocket
@@ -283,6 +284,17 @@ SPRITE_FX_DEFAULT_S = 0.6
 SPRITE_FX_MAX_DY = 20000.0
 # Reported in the status: this kiosk plays an entity's `fx`.
 SPRITE_FX = 1
+# A scripted creature (`motion.mode == "script"`): a timed run of beats played
+# once on the clock, each beat with its own picture. At most this many beats
+# and this many different pictures, and each beat's start and end center a
+# world fraction within these bounds (a creature may stand outside the world).
+SPRITE_SCRIPT_MAX_SEGMENTS = 64
+SPRITE_SCRIPT_MAX_URLS = 12
+SPRITE_SCRIPT_MIN_FRAC = -1.0
+SPRITE_SCRIPT_MAX_FRAC = 2.0
+# Reported in the status: this kiosk plays scripted creatures. The manager
+# sends one only to a frame that says so.
+SPRITE_SCRIPT = 1
 # What this client can do, sent when it registers and in every status report.
 # "grow_row": a re-sent clock-synced slideshow row that is longer but the same
 # playlist (same playlist_name, still holding the picture on screen) swaps in
@@ -3864,7 +3876,7 @@ class PiFrameClient:
                 return None
 
         mode = motion.get("mode")
-        if mode not in ("sweep", "pinned", "path"):
+        if mode not in ("sweep", "pinned", "path", "script"):
             _bad("motion_mode", id=entity_id, mode=str(mode))
             return None
         # phase_s is soft in both modes: a missing / malformed phase
@@ -3877,7 +3889,13 @@ class PiFrameClient:
         # travel (the renderer nets it against reverse); anything else
         # leaves the art as drawn.
         flip = motion.get("flip") is True
-        if mode == "pinned":
+        if mode == "script":
+            # A timed run of beats played once (phase_s and flip mean
+            # nothing here; each beat carries its own facing).
+            motion_payload = PiFrameClient._extract_sprite_script(entity_id, motion, _bad)
+            if motion_payload is None:
+                return None
+        elif mode == "pinned":
             # Anchored at a fixed world point - no sweep, no bob, frames
             # still stepping on the shared clock. The x/y anchors locate
             # the sprite's CENTER as world fractions; soft fields, mid-world
@@ -3950,6 +3968,41 @@ class PiFrameClient:
                 "reverse": reverse,
                 "flip": flip,
             }
+
+        sprite_payload = PiFrameClient._extract_sprite_payload(entity_id, sprite, _bad)
+        if sprite_payload is None:
+            return None
+
+        entity_payload: Dict[str, Any] = {
+            "id": entity_id,
+            "sprite": sprite_payload,
+            "motion": motion_payload,
+        }
+        # A guest carries its own end: `until` is the wall-clock time
+        # (epoch seconds) after which the kiosk no longer draws it, so a
+        # take-off that never arrives can't leave it crossing forever.
+        # Soft like phase_s: anything but a finite number > 0 is left off
+        # and the entity simply has no end of its own.
+        until = _finite_number(raw.get("until"))
+        if until is not None and until > 0:
+            entity_payload["until"] = until
+        # How it comes in and goes out (a flyover card fading or sliding).
+        # All or nothing: one bad key leaves the entity drawn exactly as
+        # without it, never with half a transition. A scripted creature
+        # has none: its beats are its whole way in and out.
+        fx = _sprite_fx(raw.get("fx")) if mode != "script" else None
+        if fx is not None:
+            entity_payload["fx"] = fx
+        return entity_payload
+
+    @staticmethod
+    def _extract_sprite_payload(
+        entity_id: str, sprite: Dict[str, Any], _bad: Callable[..., None]
+    ) -> Optional[Dict[str, Any]]:
+        """Return one normalized sprite (`circle` or `image`, with an image's
+        optional `anim`), or None after `_bad(reason, ...)` when it is
+        malformed. An entity's own sprite and each beat of a scripted
+        creature go through these same checks."""
 
         # Two sprite kinds. `circle` is the built-in primitive (one size,
         # one color); `image` paints a media file (transparent PNGs from
@@ -4063,27 +4116,77 @@ class PiFrameClient:
         else:
             _bad("sprite_kind", id=entity_id, kind=str(kind))
             return None
+        return sprite_payload
 
-        entity_payload: Dict[str, Any] = {
-            "id": entity_id,
-            "sprite": sprite_payload,
-            "motion": motion_payload,
-        }
-        # A guest carries its own end: `until` is the wall-clock time
-        # (epoch seconds) after which the kiosk no longer draws it, so a
-        # take-off that never arrives can't leave it crossing forever.
-        # Soft like phase_s: anything but a finite number > 0 is left off
-        # and the entity simply has no end of its own.
-        until = _finite_number(raw.get("until"))
-        if until is not None and until > 0:
-            entity_payload["until"] = until
-        # How it comes in and goes out (a flyover card fading or sliding).
-        # All or nothing: one bad key leaves the entity drawn exactly as
-        # without it, never with half a transition.
-        fx = _sprite_fx(raw.get("fx"))
-        if fx is not None:
-            entity_payload["fx"] = fx
-        return entity_payload
+    @staticmethod
+    def _extract_sprite_script(
+        entity_id: str, motion: Dict[str, Any], _bad: Callable[..., None]
+    ) -> Optional[Dict[str, Any]]:
+        """Return a scripted creature's motion, or None after `_bad(...)`.
+
+        `segments` is 1 to SPRITE_SCRIPT_MAX_SEGMENTS beats in time order,
+        each {t0, t1: epoch seconds (t1 > t0, t0 never before the beat
+        before's t1; a gap is allowed), from, to: [x, y] world fractions of
+        the sprite's center within SPRITE_SCRIPT_MIN_FRAC..MAX_FRAC, flip,
+        loop: booleans (only strict True counts), sprite: an image sprite
+        with the same checks as an entity's own}, at most
+        SPRITE_SCRIPT_MAX_URLS different pictures. Anything else wrong drops
+        the whole entity; other keys are not passed on."""
+        raw_segments = motion.get("segments")
+        if not isinstance(raw_segments, list) or not 1 <= len(raw_segments) <= SPRITE_SCRIPT_MAX_SEGMENTS:
+            count = len(raw_segments) if isinstance(raw_segments, list) else None
+            _bad("script_segments", id=entity_id, count=count)
+            return None
+        segments: List[Dict[str, Any]] = []
+        srcs = set()
+        last_t1: Optional[float] = None
+        for k, seg in enumerate(raw_segments):
+            if not isinstance(seg, dict):
+                _bad("script_segment", id=entity_id, segment=k)
+                return None
+            t0 = _finite_number(seg.get("t0"))
+            t1 = _finite_number(seg.get("t1"))
+            if t0 is None or t1 is None or t1 <= t0 or (last_t1 is not None and t0 < last_t1):
+                _bad("script_times", id=entity_id, segment=k)
+                return None
+            ends: List[List[float]] = []
+            for key in ("from", "to"):
+                point = seg.get(key)
+                xy = (
+                    [_finite_number(point[0]), _finite_number(point[1])]
+                    if isinstance(point, (list, tuple)) and len(point) == 2
+                    else [None, None]
+                )
+                if any(
+                    v is None or not SPRITE_SCRIPT_MIN_FRAC <= v <= SPRITE_SCRIPT_MAX_FRAC for v in xy
+                ):
+                    _bad("script_point", id=entity_id, segment=k, end=key)
+                    return None
+                ends.append(xy)
+            sprite = seg.get("sprite")
+            if not isinstance(sprite, dict) or sprite.get("kind") != "image":
+                _bad("script_sprite", id=entity_id, segment=k)
+                return None
+            sprite_payload = PiFrameClient._extract_sprite_payload(
+                entity_id, sprite, functools.partial(_bad, segment=k)
+            )
+            if sprite_payload is None:
+                return None
+            srcs.add(sprite_payload["src"])
+            if len(srcs) > SPRITE_SCRIPT_MAX_URLS:
+                _bad("script_urls", id=entity_id, max=SPRITE_SCRIPT_MAX_URLS)
+                return None
+            segments.append({
+                "t0": t0,
+                "t1": t1,
+                "from": ends[0],
+                "to": ends[1],
+                "flip": seg.get("flip") is True,
+                "loop": seg.get("loop") is True,
+                "sprite": sprite_payload,
+            })
+            last_t1 = t1
+        return {"mode": "script", "segments": segments}
 
     @classmethod
     def _extract_sprite_show(cls, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -4546,6 +4649,8 @@ class PiFrameClient:
                 "sprite_until": SPRITE_UNTIL,
                 # And plays an entity's fx (fading or sliding in and out).
                 "sprite_fx": SPRITE_FX,
+                # And plays a scripted creature (motion mode "script").
+                "sprite_script": SPRITE_SCRIPT,
                 # What videos this screen plays: the manager doesn't send
                 # it the ones it can't (see VIDEO_PLAYABLE_EXTENSIONS).
                 "video_support": _video_support(),

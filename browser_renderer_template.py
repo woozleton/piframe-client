@@ -3429,6 +3429,25 @@ def render_browser_html(
        the segment it is walking: net mirror = (dirX < 0) XOR flip, so a
        vertical segment (dirX == 0) faces forward.
 
+       A SCRIPT entity (motion.mode == "script") plays a timed run of
+       BEATS once instead of looping: motion.segments is 1..64 beats in
+       time order that never overlap, each {{t0, t1, from, to, flip, loop,
+       sprite}} with its own image sprite. On the same shifted clock t
+       (no phase_s, no fx):
+
+         beat k    = the one with t0 <= t < t1; none before the first t0,
+                     in a gap or from the last t1 on (nothing drawn)
+         u         = (t - t0) / (t1 - t0)
+         center    = from + (to - from) * u   (world fractions, -1..2)
+         tick      = floor((t - t0) * fps)
+         cell      = loop ? seq[tick mod len] : seq[min(tick, len - 1)]
+                     (frames for len without a seq)
+
+       and the art is mirrored when the beat's flip is true. A beat's
+       picture swaps in on the creature's one box (boxKey). Every beat's
+       picture is asked for and decoded the moment the cast is read
+       (spriteScriptWarm); one that fails hides only its own beats.
+
        (both are the ball path from scripts/mural/make_test_master.py, so
        sprite runs and pre-rendered masters describe the same motion.)
        t is the wall clock plus this surface's optional latency_ms/1000,
@@ -3513,7 +3532,7 @@ def render_browser_html(
     const spriteLayer = document.getElementById("spriteLayer");
     const SPRITE_MAX_ENTITIES = 256;
     // Pool slots: {{ el, id, visible, boxKey, frameIndex, isAnim, touched, z,
-    // bornMs, alpha }}.
+    // bornMs, alpha, scriptBeat }}.
     // id === null means the slot is free for the next new entity.
     const spriteSlots = [];
     // The slots by entity id and the free ones, so an entity finds its box
@@ -3566,18 +3585,23 @@ def render_browser_html(
       const box = ent.sprite;
       if (!motion || !box) return false;
       // NaN fails every comparison, so these cover missing / junk values.
-      // THREE motion modes, each with its own required fields: a sweeping
+      // FOUR motion modes, each with its own required fields: a sweeping
       // entity needs positive periods, a PINNED one carries x/y anchors
       // and deliberately no periods at all, a PATH one a polyline and a
-      // lap time. Gating them all on "sweep" would drop every pinned or
-      // routed creature here - and blank the whole overlay via
-      // spriteConfigValid when a cast holds nothing else.
+      // lap time, a SCRIPT one its beats. Gating them all on "sweep" would
+      // drop every pinned, routed or scripted creature here - and blank
+      // the whole overlay via spriteConfigValid when a cast holds nothing
+      // else.
       if (motion.mode === "pinned") {{
         if (!isFinite(spriteNum(motion.x_frac))) return false;
         if (!isFinite(spriteNum(motion.y_frac))) return false;
       }} else if (motion.mode === "path") {{
         if (!Array.isArray(motion.points) || motion.points.length < 2) return false;
         if (!(spriteNum(motion.sweep_s) > 0)) return false;
+      }} else if (motion.mode === "script") {{
+        // Each beat is checked as it comes up (spriteScriptBeat), so this
+        // stays one test a frame however many beats there are.
+        if (!Array.isArray(motion.segments) || !motion.segments.length) return false;
       }} else if (motion.mode === "sweep") {{
         if (!(spriteNum(motion.sweep_s) > 0)) return false;
         if (!(spriteNum(motion.y_period_s) > 0)) return false;
@@ -3638,6 +3662,71 @@ def render_browser_html(
       warm.src = box.src;
     }}
 
+    // A scripted creature's pictures by src: the Image asked for each (kept,
+    // so its decoded picture stays at hand while the cast lasts) and whether
+    // it failed. Chromium keeps a failed load for as long as the page runs,
+    // so asking again would never help: a failed picture stays failed until
+    // a cast without it lets it go, and hides only the beats that show it.
+    const spriteScriptPics = new Map();
+
+    function spriteScriptWarm(cast) {{
+      // Run once per cast read from its file, never per frame: every beat's
+      // picture of every scripted creature is asked for and decoded at once
+      // (the manager sends the show at least 5 s ahead), so a beat's first
+      // cell is on screen on time. A cast without one asks for nothing and
+      // lets the last ones go.
+      const wanted = new Set();
+      const list = cast && Array.isArray(cast.entities) ? cast.entities : [];
+      for (let i = 0; i < list.length; i++) {{
+        const motion = list[i] && list[i].motion;
+        if (!motion || motion.mode !== "script" || !Array.isArray(motion.segments)) continue;
+        for (let j = 0; j < motion.segments.length; j++) {{
+          const box = motion.segments[j] && motion.segments[j].sprite;
+          if (!box || typeof box.src !== "string" || !box.src) continue;
+          wanted.add(box.src);
+          if (spriteScriptPics.has(box.src)) continue;
+          const pic = {{ img: new Image(), failed: false }};
+          pic.img.onerror = () => {{ pic.failed = true; }};
+          pic.img.src = box.src;
+          if (typeof pic.img.decode === "function") {{
+            // A refused decode counts only when the picture really is
+            // broken (complete with no width), never for a passing reason.
+            pic.img.decode().catch(() => {{
+              if (pic.img.complete && pic.img.naturalWidth === 0) pic.failed = true;
+            }});
+          }}
+          spriteScriptPics.set(box.src, pic);
+        }}
+      }}
+      for (const src of spriteScriptPics.keys()) {{
+        if (!wanted.has(src)) spriteScriptPics.delete(src);
+      }}
+    }}
+
+    function spriteScriptBeat(slot, segs, t) {{
+      // The beat the shifted clock t falls in (t0 <= t < t1), or null before
+      // the first, in a gap, from the last t1 on, and on a beat whose
+      // picture failed to load. Beats are in time order and never overlap,
+      // so the search starts at the beat this box drew last and only walks
+      // forward (from the first again when the clock went back or a new
+      // cast came): one or two comparisons a frame, never a scan.
+      const n = segs.length;
+      let k = slot.scriptBeat;
+      if (!(k >= 0 && k < n) || !segs[k] || !(segs[k].t0 <= t)) k = 0;
+      while (k < n && segs[k] && t >= segs[k].t1) k++;
+      slot.scriptBeat = k;
+      const seg = k < n ? segs[k] : null;
+      if (!seg || !(t >= seg.t0)) return null;
+      // The client checked every beat; this only keeps junk from throwing.
+      const box = seg.sprite;
+      if (!box || box.kind !== "image" || typeof box.src !== "string" || !box.src) return null;
+      if (!(spriteNum(box.w) > 0) || !(spriteNum(box.h) > 0)) return null;
+      if (!Array.isArray(seg.from) || !Array.isArray(seg.to)) return null;
+      const pic = spriteScriptPics.get(box.src);
+      if (pic && pic.failed) return null;
+      return seg;
+    }}
+
     function spriteSetVisible(slot, visible) {{
       const flag = !!visible;
       if (flag === slot.visible) return;
@@ -3682,7 +3771,9 @@ def render_browser_html(
         z: -1,
         bornMs: frameMs,
         // The box's opacity as written (CSS starts it at 1).
-        alpha: 1
+        alpha: 1,
+        // A scripted creature's beat drawn last (spriteScriptBeat's start).
+        scriptBeat: 0
       }};
       spriteSlots.push(slot);
       spriteSlotById.set(id, slot);
@@ -3775,15 +3866,23 @@ def render_browser_html(
     }}
 
     function spriteDrawEntity(slot, sp, ent, tBase, nowS, frameMs) {{
-      const box = ent.sprite;
       const motion = ent.motion;
+      // A scripted creature draws the beat this moment falls in, with that
+      // beat's own picture, place and facing, and nothing outside its beats.
+      const seg = motion.mode === "script" ? spriteScriptBeat(slot, motion.segments, tBase) : null;
+      if (motion.mode === "script" && !seg) {{
+        spriteSetVisible(slot, false);
+        return;
+      }}
+      const box = seg ? seg.sprite : ent.sprite;
       const isImage = box.kind === "image";
       spritePreload(box);
       // Per-entity time: the shared, latency-compensated clock plus this
       // entity's phase offset. Missing / junk phase degrades to 0, which
-      // simply puts the entity in step with an unphased one.
+      // simply puts the entity in step with an unphased one. A scripted
+      // creature has no phase: its beats are on the shared clock itself.
       const phaseRaw = Number(motion.phase_s);
-      const t = tBase + (isFinite(phaseRaw) ? phaseRaw : 0);
+      const t = tBase + (!seg && isFinite(phaseRaw) ? phaseRaw : 0);
       // World dimensions per kind: a circle is square (size drives both),
       // an image carries independent w/h (of a SINGLE frame when it is a
       // sprite sheet). Width feeds the offscreen sweep bounds, height the
@@ -3827,6 +3926,12 @@ def render_browser_html(
         worldX = ax + (bx - ax) * u - spriteW / 2;
         worldY = ay + (by - ay) * u - spriteH / 2;
         dirX = (bx - ax) * (motion.reverse === true ? -1 : 1);
+      }} else if (seg) {{
+        // A beat: the CENTER goes in a straight line from `from` at t0 to
+        // `to` at t1 (world fractions; from == to stands still).
+        const u = (t - seg.t0) / (seg.t1 - seg.t0);
+        worldX = (seg.from[0] + (seg.to[0] - seg.from[0]) * u) * worldW - spriteW / 2;
+        worldY = (seg.from[1] + (seg.to[1] - seg.from[1]) * u) * worldH - spriteH / 2;
       }} else {{
         // reverse === true sweeps right-to-left (frac mirrored) and flips
         // the art below, so the creature faces where it is going.
@@ -3860,7 +3965,7 @@ def render_browser_html(
         spriteSetVisible(slot, false);
         return;
       }}
-      spriteFxLook(ent.fx, slot.bornMs, frameMs, nowS);
+      spriteFxLook(seg ? null : ent.fx, slot.bornMs, frameMs, nowS);
       if (spriteFxGone) {{
         spriteSetVisible(slot, false);
         return;
@@ -3904,11 +4009,15 @@ def render_browser_html(
       }}
       if (anim) {{
         // Cell off the same per-entity clock as the position, so the walk
-        // cycle is in phase across screens by construction.
-        const tick = Math.floor(t * anim.fps);
-        const index = anim.seq
-          ? anim.seq[spriteMod(tick, anim.seq.length)]
-          : spriteMod(tick, anim.frames);
+        // cycle is in phase across screens by construction. A beat counts
+        // its cells from its own t0, and one that plays once holds its last.
+        const tick = Math.floor((seg ? t - seg.t0 : t) * anim.fps);
+        const once = seg !== null && seg.loop !== true;
+        const index = once
+          ? (anim.seq ? anim.seq[Math.min(tick, anim.seq.length - 1)] : Math.min(tick, anim.frames - 1))
+          : anim.seq
+            ? anim.seq[spriteMod(tick, anim.seq.length)]
+            : spriteMod(tick, anim.frames);
         if (index !== slot.frameIndex) {{
           slot.frameIndex = index;
           slot.el.style.backgroundPosition =
@@ -3918,8 +4027,9 @@ def render_browser_html(
       }}
       // Facing: travel mirrors the art (reverse), flip mirrors it again
       // independently - a pinned sprite has no travel, so flip alone rules,
-      // and a route's travel is whichever segment it is walking.
-      const mirrored = motion.mode === "pinned"
+      // and a route's travel is whichever segment it is walking. A beat's
+      // own flip alone decides a scripted creature's facing.
+      const mirrored = seg ? seg.flip === true : motion.mode === "pinned"
         ? motion.flip === true
         : (motion.mode === "path"
           ? (dirX < 0) !== (motion.flip === true)
@@ -4124,6 +4234,7 @@ def render_browser_html(
               const spriteResponse = await fetch(`${{spriteUrl}}?ts=${{Date.now()}}`, {{ cache: "no-store" }});
               spriteState = await spriteResponse.json();
               spriteSeq = state.sprite_seq;
+              spriteScriptWarm(spriteState);
             }} catch (error) {{
               // The next poll reads it again; the last cast plays meanwhile.
             }}
