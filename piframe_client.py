@@ -2292,6 +2292,13 @@ class MpvCompanion:
         callers shouldn't depend on the return value beyond logging."""
         if not self._ensure_running():
             return False
+        return self._send_raw(cmd)
+
+    def _send_raw(self, cmd: List[Any]) -> bool:
+        """The send itself, to an mpv the caller knows is running. It takes
+        no lock, so a caller that already holds `_lock` (shutdown) can use
+        it: `_send_command` goes through `_ensure_running`, which takes
+        `_lock`, and that lock is not re-entrant."""
         try:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.settimeout(2.0)
@@ -2713,7 +2720,10 @@ class MpvCompanion:
             if not self._is_running():
                 self.process = None
                 return
-            self._send_command(["quit"])
+            # `_send_raw`, never `_send_command`: this holds `_lock`, which
+            # `_send_command` would wait on forever (the client then hung
+            # at shutdown whenever music was playing, until it was killed).
+            self._send_raw(["quit"])
             try:
                 self.process.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
