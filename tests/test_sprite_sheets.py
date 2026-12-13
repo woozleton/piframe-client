@@ -59,3 +59,14 @@ def test_the_template_steps_a_sheet_by_column_row_and_play_order():
     assert "(-((index % anim.cols) * boxW)).toFixed(1)" in page
     assert "(Math.ceil(anim.frames / anim.cols) * boxH).toFixed(1)" in page
     assert piframe_client.SPRITE_SHEETS == 1
+
+
+def test_a_still_picture_in_a_box_a_sheet_left_starts_at_its_own_corner():
+    # A box handed back by a creature that stepped through a sheet forgets it was one, but keeps the sheet's last
+    # offset. A still picture painted there lay outside its own box: a flyover's banner and card never showed on a
+    # frame a scripted creature had just left. So a still picture always writes its offset.
+    page = Path(piframe_client.__file__).with_name("browser_renderer_template.py").read_text(encoding="utf-8")
+    still = page.index('slot.el.style.backgroundSize = "100% 100%";')
+    branch = page[still:page.index('slot.el.style.backgroundColor = "transparent";', still)]
+    assert 'slot.el.style.backgroundPosition = "0px 0px";' in branch
+    assert "if (slot.isAnim)" not in branch

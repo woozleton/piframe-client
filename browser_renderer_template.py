@@ -4001,7 +4001,12 @@ def render_browser_html(
             slot.frameIndex = -1;
           }} else {{
             slot.el.style.backgroundSize = "100% 100%";
-            if (slot.isAnim) slot.el.style.backgroundPosition = "0px 0px";
+            // Always, not only after a strip of this entity's own: a box
+            // handed back by a creature that stepped through a sheet has
+            // forgotten it was one (spriteResetSlot) but still carries
+            // that sheet's last offset, and a still picture painted at it
+            // lies outside its own box - nothing shows.
+            slot.el.style.backgroundPosition = "0px 0px";
           }}
           slot.el.style.backgroundColor = "transparent";
           slot.el.style.borderRadius = "0";
