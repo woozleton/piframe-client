@@ -16,6 +16,7 @@ import functools
 import json
 import math
 import os
+import posixpath
 import random
 import shlex
 import shutil
@@ -295,6 +296,44 @@ SPRITE_SCRIPT_MAX_FRAC = 2.0
 # Reported in the status: this kiosk plays scripted creatures. The manager
 # sends one only to a frame that says so.
 SPRITE_SCRIPT = 1
+# A scripted creature's `cues`: timed sounds this frame plays as the creature
+# does something on it (a giggle as it peeks, a boing as it hops). At most this
+# many per entity (the first ones; more are dropped), each a `.wav` under the
+# media root, its `gain` an amplitude factor within 0..SPRITE_CUE_MAX_GAIN.
+SPRITE_CUES_MAX = 32
+SPRITE_CUE_MAX_GAIN = 2.0
+# Reported in the status (while `paplay` and `pacat` are installed): this
+# frame plays a scripted creature's cues. The manager sends cues only to a
+# frame that says so.
+SPRITE_SOUND = 1
+# The cue player (SpriteSound). Each sound is its own `paplay`, started this
+# long before its moment: what `paplay` takes from start to sound with the
+# sink awake (measured on a frame: a 0.10 s file runs 0.227 s start to exit).
+try:
+    SOUND_LEAD_S = max(0.0, float(os.environ.get("PIFRAME_SOUND_LEAD_MS", "80"))) / 1000.0
+except ValueError:
+    SOUND_LEAD_S = 0.08
+SOUND_PLAYER_BIN = "paplay"
+SOUND_AWAKE_BIN = "pacat"
+# A cue already later than this when it arrives (or when its moment is
+# reached) is skipped, never played late.
+SOUND_LATE_S = 0.25
+# The silent keep-awake stream opens this long before a cue's start (at once
+# when the cue is nearer) and closes once no sound plays and none is that near:
+# a TV drops the start of sound that follows silence, and an idle sink takes a
+# moment to wake.
+SOUND_AWAKE_BEFORE_S = 2.0
+# Sounds heard at once; one more stops the oldest.
+SOUND_MAX_PLAYING = 4
+# How often the player looks at its running sounds while any plays, and how
+# long a stopped one has to exit before it is killed.
+SOUND_POLL_S = 0.05
+SOUND_STOP_GRACE_S = 1.0
+# A cue started or skipped is remembered this long (from its start moment) so
+# the same show arriving again never starts it twice.
+SOUND_FORGET_S = 120.0
+# PulseAudio's 100% stream volume (PA_VOLUME_NORM).
+PA_VOLUME_NORM = 65536
 # What this client can do, sent when it registers and in every status report.
 # "grow_row": a re-sent clock-synced slideshow row that is longer but the same
 # playlist (same playlist_name, still holding the picture on screen) swaps in
@@ -389,6 +428,23 @@ def _sprite_web_url(value: Any) -> bool:
     if not set(host) <= _SPRITE_WEB_HOST_CHARS:
         return False
     return any(host == allowed or host.endswith("." + allowed) for allowed in SPRITE_WEB_HOSTS)
+
+
+def _sprite_cue_path(value: Any) -> Optional[str]:
+    """A sound cue's `url` as a file path, or None when it is unusable.
+
+    Mapped exactly as a sprite's url is (`_normalize_media_url`, the share's
+    UNC form onto NAS_ROOT), then kept only when it is a `.wav` inside
+    NAS_ROOT in its plain form: `paplay` reads it straight off the mount, so
+    a `..`, a doubled slash or anything outside the media root is refused."""
+    if not isinstance(value, str):
+        return None
+    path = (_normalize_media_url(value) or "").strip()
+    if not path.startswith(f"{NAS_ROOT}/") or posixpath.normpath(path) != path:
+        return None
+    if not path.lower().endswith(".wav"):
+        return None
+    return path
 
 
 def _finite_number(value: Any) -> Optional[float]:
@@ -2661,6 +2717,372 @@ class MpvCompanion:
                 pass
 
 
+def _paplay_volume(volume: float, gain: float) -> int:
+    """The `paplay --volume` (0..PA_VOLUME_NORM) that makes a cue of `gain`
+    about as loud as a video's sound at the frame's `volume` (0-100).
+
+    The kiosk page plays a video at `<video>.volume = volume / 100`, a plain
+    amplitude factor, so a cue's amplitude is `volume / 100 * gain`.
+    PulseAudio (and PipeWire's pulse server) turn a stream volume into
+    amplitude on a cubic curve ((v / PA_VOLUME_NORM) ** 3), so the stream
+    volume is that amplitude's cube root. Never past 100%: a louder stream
+    than that would clip. (The companion music is on mpv's own cubic curve,
+    far quieter at a low volume: a cue matches the video sound, not it.)"""
+    level = max(0.0, min(100.0, float(volume))) / 100.0
+    amplitude = min(1.0, level * max(0.0, min(SPRITE_CUE_MAX_GAIN, float(gain))))
+    return int(round(PA_VOLUME_NORM * amplitude ** (1.0 / 3.0)))
+
+
+class SpriteSound:
+    """Plays a scripted creature's timed sound cues (a giggle as it peeks, a
+    boing as it hops), each as its own `paplay` stream that the sound server
+    mixes with the companion music and the video sound, never instead of
+    them. The kiosk page's own sound is no use for this: Chromium's stream is
+    muted at the sound server while the companion plays.
+
+    `update()` is handed every cue the current show wants (on each
+    sprite_show) and `stop_all()` drops them all (sprite_stop). A cue is
+    the triple (entity id, t, url): one already scheduled, playing or played
+    is never started twice; one no longer wanted is dropped, and stopped if
+    it is playing. It starts at `t - latency_ms/1000 - SOUND_LEAD_S` on the
+    system clock (the clock the page places the creature with), or not at
+    all when it is more than SOUND_LATE_S late. A silent keep-awake stream
+    (`pacat` fed zeros) runs from SOUND_AWAKE_BEFORE_S before a cue until
+    the last sound has ended, then closes. At most SOUND_MAX_PLAYING sounds
+    at once (one more stops the oldest); every process is reaped, and
+    shutdown() ends any still running.
+
+    One worker thread (`sprite-sound`) does the timing; it runs only while
+    something is scheduled or playing and never on the socket's thread. All
+    state is guarded by `_cond`. `clock`, `popen`, `which`, `exists` and
+    `start_thread` are seams for the tests (no real sound, no real sleep).
+    `levels()` returns the frame's (volume 0-100, muted) at the moment a
+    sound starts."""
+
+    def __init__(
+        self,
+        levels: Callable[[], tuple],
+        *,
+        clock: Callable[[], float] = time.time,
+        popen: Callable[..., Any] = subprocess.Popen,
+        which: Callable[[str], Optional[str]] = shutil.which,
+        exists: Callable[[str], bool] = os.path.isfile,
+        start_thread: Optional[Callable[[Callable[[], None], str], None]] = None,
+    ) -> None:
+        self._levels = levels
+        self._clock = clock
+        self._popen = popen
+        self._exists = exists
+        self._start_thread = start_thread or self._daemon_thread
+        self._cond = threading.Condition()
+        # key (id, t, url) -> {"key", "url", "gain", "start_at", "until"}
+        self._scheduled: Dict[tuple, Dict[str, Any]] = {}
+        # Sounds playing, oldest first: {"key", "proc", "until"}.
+        self._playing: List[Dict[str, Any]] = []
+        # Stopped processes not yet exited: {"proc", "deadline"}.
+        self._stopping: List[Dict[str, Any]] = []
+        # Every cue started (playing or played) or skipped -> its start moment.
+        self._done: Dict[tuple, float] = {}
+        # The keep-awake stream: {"proc", "stop": threading.Event} or None.
+        self._awake: Optional[Dict[str, Any]] = None
+        # True once the keep-awake stream failed while wanted; tried again
+        # only after it is no longer wanted.
+        self._awake_spent = False
+        self._missing_logged: set = set()
+        self._worker_on = False
+        self._closed = False
+        self._player_bin = which(SOUND_PLAYER_BIN)
+        self._awake_bin = which(SOUND_AWAKE_BIN)
+        self.available = bool(self._player_bin and self._awake_bin)
+        if not self.available:
+            _log(
+                "sprite_sound_unavailable",
+                missing=",".join(
+                    name
+                    for name, found in (
+                        (SOUND_PLAYER_BIN, self._player_bin),
+                        (SOUND_AWAKE_BIN, self._awake_bin),
+                    )
+                    if not found
+                ),
+            )
+
+    @staticmethod
+    def _daemon_thread(target: Callable[[], None], name: str) -> None:
+        threading.Thread(target=target, name=name, daemon=True).start()
+
+    def update(self, cues: List[Dict[str, Any]], latency_ms: float) -> None:
+        """The cues the show wants now: [{"id", "t", "url", "gain",
+        "until"}] (`until` the entity's own end or None), with the show's
+        `latency_ms`. Anything scheduled or playing that is not in it is
+        dropped / stopped."""
+        if not self.available:
+            return
+        with self._cond:
+            if self._closed or (not cues and not self._scheduled and not self._playing):
+                return
+            now = self._clock()
+            shift = latency_ms / 1000.0
+            wanted = set()
+            for cue in cues:
+                key = (cue["id"], cue["t"], cue["url"])
+                wanted.add(key)
+                entry = {
+                    "key": key,
+                    "url": cue["url"],
+                    "gain": cue["gain"],
+                    "start_at": cue["t"] - shift - SOUND_LEAD_S,
+                    "until": cue.get("until"),
+                }
+                if key in self._scheduled:
+                    # Kept; a changed latency moves its moment.
+                    self._scheduled[key] = entry
+                    continue
+                if key in self._done:
+                    continue
+                late = now - entry["start_at"]
+                if late > SOUND_LATE_S:
+                    self._done[key] = entry["start_at"]
+                    _log("sound_cue_late", id=key[0], file=Path(key[2]).name, late_ms=int(late * 1000))
+                    continue
+                self._scheduled[key] = entry
+            for key in [k for k in self._scheduled if k not in wanted]:
+                del self._scheduled[key]
+            for item in [p for p in self._playing if p["key"] not in wanted]:
+                self._stop_playing(item, now)
+            self._kick()
+
+    def stop_all(self, reason: str) -> None:
+        """Drop every cue and stop every sound (the show is over)."""
+        with self._cond:
+            if not (self._scheduled or self._playing or self._awake):
+                return
+            now = self._clock()
+            dropped = len(self._scheduled)
+            stopped = len(self._playing)
+            self._scheduled.clear()
+            for item in list(self._playing):
+                self._stop_playing(item, now)
+            self._keep_awake(now)
+            _log("sound_cues_stopped", reason=reason, dropped=dropped, stopped=stopped)
+            self._kick()
+
+    def tick(self) -> Optional[float]:
+        """Do what is due now; return when next to look (None: nothing left)."""
+        with self._cond:
+            return self._tick_locked(self._clock())
+
+    def shutdown(self) -> None:
+        """End every sound and the keep-awake stream (client teardown)."""
+        with self._cond:
+            self._closed = True
+            self._scheduled.clear()
+            procs = [p["proc"] for p in self._playing] + [p["proc"] for p in self._stopping]
+            if self._awake is not None:
+                self._awake["stop"].set()
+                procs.append(self._awake["proc"])
+            self._playing.clear()
+            self._stopping.clear()
+            self._awake = None
+            self._cond.notify_all()
+        for proc in procs:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        for proc in procs:
+            try:
+                proc.wait(timeout=SOUND_STOP_GRACE_S)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=SOUND_STOP_GRACE_S)
+                except Exception:
+                    pass
+
+    # --- internals (called with _cond held) ------------------------------
+    def _kick(self) -> None:
+        if not self._worker_on:
+            self._worker_on = True
+            self._start_thread(self._run, "sprite-sound")
+        self._cond.notify_all()
+
+    def _run(self) -> None:
+        with self._cond:
+            while True:
+                wake = None if self._closed else self._tick_locked(self._clock())
+                if wake is None:
+                    self._worker_on = False
+                    return
+                self._cond.wait(timeout=max(0.0, wake - self._clock()))
+
+    def _tick_locked(self, now: float) -> Optional[float]:
+        # Reap what has ended; kill what would not stop.
+        self._playing = [p for p in self._playing if p["proc"].poll() is None]
+        for item in list(self._stopping):
+            if item["proc"].poll() is not None:
+                self._stopping.remove(item)
+            elif now >= item["deadline"]:
+                try:
+                    item["proc"].kill()
+                except Exception:
+                    pass
+                item["deadline"] = now + SOUND_STOP_GRACE_S
+        # A creature past its own `until` is gone from the page: quiet too.
+        for key, entry in list(self._scheduled.items()):
+            if entry["until"] is not None and now >= entry["until"]:
+                del self._scheduled[key]
+        for item in list(self._playing):
+            if item["until"] is not None and now >= item["until"]:
+                self._stop_playing(item, now)
+        for key, start_at in list(self._done.items()):
+            if now - start_at > SOUND_FORGET_S:
+                del self._done[key]
+        # The keep-awake stream first, so it runs before a sound due now.
+        self._keep_awake(now)
+        due = sorted(
+            (e for e in self._scheduled.values() if e["start_at"] <= now),
+            key=lambda e: e["start_at"],
+        )
+        for entry in due:
+            del self._scheduled[entry["key"]]
+            self._done[entry["key"]] = entry["start_at"]
+            late = now - entry["start_at"]
+            if late > SOUND_LATE_S:
+                _log("sound_cue_late", id=entry["key"][0], file=Path(entry["url"]).name, late_ms=int(late * 1000))
+                continue
+            self._start_sound(entry, now)
+        self._keep_awake(now)
+        times: List[float] = []
+        for entry in self._scheduled.values():
+            times.append(entry["start_at"])
+            if self._awake is None and entry["start_at"] - SOUND_AWAKE_BEFORE_S > now:
+                times.append(entry["start_at"] - SOUND_AWAKE_BEFORE_S)
+            if entry["until"] is not None:
+                times.append(entry["until"])
+        if self._playing or self._stopping:
+            times.append(now + SOUND_POLL_S)
+        return min(times) if times else None
+
+    def _keep_awake(self, now: float) -> None:
+        awake = self._awake
+        if awake is not None and awake["proc"].poll() is not None:
+            _log("sound_awake_exited", code=awake["proc"].poll())
+            awake["stop"].set()
+            self._awake = None
+            self._awake_spent = True
+        want = bool(self._playing) or any(
+            e["start_at"] - now <= SOUND_AWAKE_BEFORE_S for e in self._scheduled.values()
+        )
+        if not want:
+            self._awake_spent = False
+            if self._awake is not None:
+                self._close_awake(now)
+            return
+        if self._awake is not None or self._awake_spent:
+            return
+        volume, muted = self._levels()
+        if muted or volume <= 0:
+            return
+        try:
+            proc = self._popen(
+                [
+                    self._awake_bin,
+                    "--playback",
+                    "--raw",
+                    "--format=s16le",
+                    "--rate=48000",
+                    "--channels=2",
+                    "--client-name=piframe-sound",
+                    "--stream-name=keep-awake",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception as exc:
+            _log("sound_awake_spawn_failed", error=str(exc))
+            self._awake_spent = True
+            return
+        stop = threading.Event()
+        self._awake = {"proc": proc, "stop": stop}
+        self._start_thread(functools.partial(self._feed_silence, proc, stop), "sprite-sound-silence")
+        _log("sound_awake_opened", pid=getattr(proc, "pid", None))
+
+    def _close_awake(self, now: float) -> None:
+        awake = self._awake
+        self._awake = None
+        awake["stop"].set()
+        try:
+            awake["proc"].terminate()
+        except Exception:
+            pass
+        self._stopping.append({"proc": awake["proc"], "deadline": now + SOUND_STOP_GRACE_S})
+        _log("sound_awake_closed")
+
+    @staticmethod
+    def _feed_silence(proc: Any, stop: threading.Event) -> None:
+        """Feed the keep-awake `pacat` zeros (0.1 s at a time; the writes
+        block at its pace) until told to stop or it goes away. If the client
+        dies, the pipe closes and `pacat` ends with it."""
+        chunk = bytes(19200)  # 0.1 s of 48 kHz stereo s16le
+        try:
+            while not stop.is_set():
+                proc.stdin.write(chunk)
+                proc.stdin.flush()
+        except Exception:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+
+    def _stop_playing(self, item: Dict[str, Any], now: float) -> None:
+        self._playing.remove(item)
+        try:
+            item["proc"].terminate()
+        except Exception:
+            pass
+        self._stopping.append({"proc": item["proc"], "deadline": now + SOUND_STOP_GRACE_S})
+        _log("sound_cue_stopped", id=item["key"][0], file=Path(item["key"][2]).name)
+
+    def _start_sound(self, entry: Dict[str, Any], now: float) -> None:
+        key = entry["key"]
+        volume, muted = self._levels()
+        if muted or volume <= 0:
+            _log("sound_cue_muted", id=key[0], file=Path(entry["url"]).name)
+            return
+        level = _paplay_volume(volume, entry["gain"])
+        if level <= 0:
+            return
+        if not self._exists(entry["url"]):
+            if entry["url"] not in self._missing_logged:
+                self._missing_logged.add(entry["url"])
+                _log("sound_file_missing", id=key[0], url=entry["url"])
+            return
+        while len(self._playing) >= SOUND_MAX_PLAYING:
+            self._stop_playing(self._playing[0], now)
+        try:
+            proc = self._popen(
+                [self._player_bin, f"--volume={level}", "--client-name=piframe-sound", entry["url"]],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception as exc:
+            _log("sound_cue_spawn_failed", id=key[0], error=str(exc))
+            return
+        self._playing.append({"key": key, "proc": proc, "until": entry["until"]})
+        _log(
+            "sound_cue_started",
+            id=key[0],
+            file=Path(entry["url"]).name,
+            volume=level,
+            late_ms=int((now - entry["start_at"]) * 1000),
+        )
+
+
 class _BrowserEventState:
     """Thread-safe holder for the latest events the browser pushes back to
     Python. Tracks slideshow index + paused flag so the status payload to
@@ -2865,6 +3287,13 @@ class PiFrameClient:
         # heartbeat. Fed by _handle_time_pong; sent by _clock_ping_loop.
         self.clock = ClockSync()
         self.companion_mpv = MpvCompanion(self.clock)
+        # A scripted creature's timed sounds, at the frame's own volume
+        # and mute: the renderer's, which are saved across restarts and are
+        # what the status reports (the companion's start at 75 on every
+        # client start, whatever was saved).
+        self.sprite_sound = SpriteSound(
+            lambda: (float(self.renderer._last_volume), bool(self.renderer._last_mute))
+        )
         self.current_playlist_name: str = ""
         self.current_playlist_id: str = ""
         self.current_video: str = ""
@@ -3813,6 +4242,9 @@ class PiFrameClient:
         # when "open URL" is clicked is a clean web session, not
         # background music continuing to play.
         self._set_companion_state([], repeat=False, mute_visual=False)
+        # A web page replaces the kiosk page, so no creature is drawn:
+        # its sounds stop too.
+        self.sprite_sound.stop_all("webview")
         self.playback_state = "webview"
         self.current_video = ""
         self.current_slideshow = []
@@ -3993,6 +4425,13 @@ class PiFrameClient:
         fx = _sprite_fx(raw.get("fx")) if mode != "script" else None
         if fx is not None:
             entity_payload["fx"] = fx
+        # A scripted creature's timed sounds (SpriteSound plays them; the
+        # sprite_show handler takes them off before the page gets the
+        # cast). Any other creature has none.
+        if mode == "script":
+            cues = PiFrameClient._extract_sprite_cues(entity_id, raw.get("cues"))
+            if cues:
+                entity_payload["cues"] = cues
         return entity_payload
 
     @staticmethod
@@ -4188,6 +4627,45 @@ class PiFrameClient:
             last_t1 = t1
         return {"mode": "script", "segments": segments}
 
+    @staticmethod
+    def _extract_sprite_cues(entity_id: str, raw: Any) -> List[Dict[str, Any]]:
+        """Return a scripted creature's sound cues, [{t, url, gain}].
+
+        Each cue is {t: epoch seconds on the segments' clock, url: a `.wav`
+        under the media root (_sprite_cue_path), gain: an amplitude factor,
+        1 when left out, held within 0..SPRITE_CUE_MAX_GAIN}. A bad cue is
+        dropped alone (`sprite_cue_invalid`), never the entity; past
+        SPRITE_CUES_MAX only the first ones are kept; other keys are not
+        passed on."""
+        if raw is None:
+            return []
+        if not isinstance(raw, list):
+            _log("sprite_cue_invalid", id=entity_id, reason="cues_not_list")
+            return []
+        if len(raw) > SPRITE_CUES_MAX:
+            _log("sprite_cue_invalid", id=entity_id, reason="cues_too_many", count=len(raw), max=SPRITE_CUES_MAX)
+            raw = raw[:SPRITE_CUES_MAX]
+        cues: List[Dict[str, Any]] = []
+        for k, cue in enumerate(raw):
+            reason = None
+            if not isinstance(cue, dict):
+                reason = "cue_not_object"
+            else:
+                t = _finite_number(cue.get("t"))
+                url = _sprite_cue_path(cue.get("url"))
+                gain = _finite_number(cue["gain"]) if "gain" in cue else 1.0
+                if t is None:
+                    reason = "cue_t"
+                elif url is None:
+                    reason = "cue_url"
+                elif gain is None:
+                    reason = "cue_gain"
+            if reason is not None:
+                _log("sprite_cue_invalid", id=entity_id, cue=k, reason=reason)
+                continue
+            cues.append({"t": t, "url": url, "gain": min(SPRITE_CUE_MAX_GAIN, max(0.0, gain))})
+        return cues
+
     @classmethod
     def _extract_sprite_show(cls, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Return a shape-valid multi-entity sprite descriptor or None.
@@ -4342,14 +4820,23 @@ class PiFrameClient:
             sprites="; ".join(summary),
             latency_ms=payload["latency_ms"],
         )
+        # A scripted creature's sounds are played here, never by the page:
+        # taken off the cast before it is written.
+        cues = []
+        for entity in payload["entities"]:
+            for cue in entity.pop("cues", ()):
+                cues.append({"id": entity["id"], "until": entity.get("until"), **cue})
         self.renderer.set_sprite(payload)
+        self.sprite_sound.update(cues, payload["latency_ms"])
 
     def _handle_sprite_stop(
         self, data: Dict[str, Any], params: Dict[str, Any]
     ) -> None:  # pylint: disable=unused-argument
-        """Clear the sprite overlay. Content underneath is untouched."""
+        """Clear the sprite overlay (and its sounds). Content underneath is
+        untouched."""
         _log("sprite_stop_command")
         self.renderer.set_sprite(None)
+        self.sprite_sound.stop_all("sprite_stop")
 
     def _handle_time_pong(
         self, data: Dict[str, Any], params: Dict[str, Any]
@@ -4421,6 +4908,10 @@ class PiFrameClient:
 
     def shutdown(self) -> None:
         self.renderer.shutdown()
+        try:
+            self.sprite_sound.shutdown()
+        except Exception:
+            pass
         try:
             self.companion_mpv.shutdown()
         except Exception:
@@ -4651,6 +5142,9 @@ class PiFrameClient:
                 "sprite_fx": SPRITE_FX,
                 # And plays a scripted creature (motion mode "script").
                 "sprite_script": SPRITE_SCRIPT,
+                # And plays a scripted creature's sound cues (while paplay
+                # and pacat are installed).
+                "sprite_sound": SPRITE_SOUND if self.sprite_sound.available else 0,
                 # What videos this screen plays: the manager doesn't send
                 # it the ones it can't (see VIDEO_PLAYABLE_EXTENSIONS).
                 "video_support": _video_support(),

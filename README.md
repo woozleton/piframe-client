@@ -529,6 +529,34 @@ sneaks to the middle, waves and leaps off):
 - the status reports `"sprite_script": 1`; the manager sends a scripted
   creature only to a frame that says so
 
+**Sounds.** A scripted entity may also carry `cues`, the sounds this frame
+plays as the creature does something on it (a giggle as it peeks, a boing
+as it hops). The manager puts a cue only in the copy of the entity for the
+screen the creature is on at that moment; a frame plays every cue it gets:
+
+```json
+"cues": [ { "t": 1785300005.0, "url": "/mnt/nas/_mural/sounds/giggle.wav", "gain": 1 },
+          { "t": 1785300007.0, "url": "/mnt/nas/_mural/sounds/boing.wav" } ]
+```
+
+- `t` is on the same clock as the beats' `t0` / `t1` (a cue whose `t` is a
+  beat's `t0` is heard as that beat appears); `url` is a `.wav` under the
+  media root, mapped like a sprite's url; `gain` (0 to 2, 1 when left out,
+  held within that) multiplies the sound's amplitude
+- 0 to 32 of them (`SPRITE_CUES_MAX`): past that only the first 32. A bad
+  cue (no finite `t`, a `url` outside the media root or not `.wav`, a
+  `gain` that is not a number) is dropped alone, never the entity
+  (`sprite_cue_invalid`: `cue_not_object`, `cue_t`, `cue_url`, `cue_gain`,
+  `cues_not_list`, `cues_too_many`). A creature that is not scripted has
+  no cues
+- the cues never reach the page: the client takes them off the cast before
+  writing it and plays them itself (see [A scripted creature's
+  sounds](#a-scripted-creatures-sounds)), so the creature is drawn the same
+  whether or not they play
+- the status reports `"sprite_sound": 1` while `paplay` and `pacat` are
+  installed (0 otherwise); the manager sends cues only to a frame that says
+  so
+
 maps it with `scaleX = viewportWidth / window.w`,
 `scaleY = viewportHeight / window.h`, moves the element with
 `translate3d` (compositor path, no layout), and hides it while it does
@@ -1341,6 +1369,9 @@ Typical events include:
 - `slideshow_command`
 - `companion_mpv_started` / `companion_mpv_loaded` /
   `companion_mpv_stopped`
+- `sound_cue_started` / `sound_cue_stopped` / `sound_cue_late` /
+  `sound_cue_muted` / `sound_cues_stopped` and `sound_awake_opened` /
+  `sound_awake_closed` (a scripted creature's sounds)
 - `browser_state_updated`
 - `renderer_transition`
 - `websocket_closed`
@@ -1369,7 +1400,7 @@ only place to see what the script actually did.
 
 ## Audio
 
-The client uses two audio paths depending on the dispatch:
+The client uses these audio paths:
 
 - **Visual content audio** (video, direct audio playback) plays
   through Chromium's `<video>` element straight to the OS audio
@@ -1378,6 +1409,9 @@ The client uses two audio paths depending on the dispatch:
   client spawns on demand. Companion items run in parallel with
   whatever visual content is on screen so the operator hears music
   over images / silent videos / muted videos.
+- **A scripted creature's sounds** play as short `paplay` streams of
+  their own, beside both (see [A scripted creature's
+  sounds](#a-scripted-creatures-sounds)).
 
 ### Why a separate mpv process
 
@@ -1619,6 +1653,50 @@ the discipline error window. The `status_update` heartbeat's
 "latency_ms"}` - `action` is one of `none | nudge | resync | hold |
 skip | arming | paused`.
 
+### A scripted creature's sounds
+
+A scripted creature's `cues` (see [Sprite overlay](#sprite-overlay-mural-road-b))
+are played by `SpriteSound`, beside `MpvCompanion`, never by the kiosk
+page (the client mutes Chromium's whole stream while the companion
+plays). Each sound is its own `paplay` stream, which the sound server
+mixes with the music and the video sound:
+
+- **When.** A cue starts at `t - latency_ms/1000 - lead` on the system
+  clock (the clock the page places the creature with), `lead` being
+  `paplay`'s own start time (`PIFRAME_SOUND_LEAD_MS`, default 80; with the
+  sink awake a 0.10 s file runs 0.227 s from start to exit, within 3 ms).
+  One worker thread (`sprite-sound`) does the timing, only while something
+  is scheduled or playing. A cue already more than 0.25 s late when it
+  arrives, or when its moment comes, is skipped, never played late.
+- **Once.** A cue is the triple (entity id, `t`, `url`): one already
+  scheduled, playing or played is never started again when the same show
+  arrives again (a guest joining the screen, a reconnect).
+- **Gone means quiet.** A show without that entity or that cue drops it
+  and stops it if it is playing; so does `sprite_stop` for every cue,
+  opening a web page (`webview_open`), and the entity's own `until`
+  passing.
+- **Awake.** A silent stream (`pacat --playback --raw` fed zeros) opens
+  2 s before a cue (at once when it is nearer) and closes once no sound
+  plays and none is that near: a TV drops the start of sound that follows
+  silence, and an idle HDMI sink takes a moment to wake. One at a time.
+- **Loudness.** The frame's own volume and mute (the renderer's: saved
+  across restarts, the ones the status reports) when the sound starts:
+  muted or volume 0, nothing is started. Otherwise the cue's amplitude is
+  `volume/100 * gain`, at most 1: as loud as a video's sound at that
+  volume (`<video>.volume` is the same plain factor). PulseAudio turns a
+  stream volume into amplitude on a cubic curve, so
+  `paplay --volume = 65536 * (volume/100 * gain)^(1/3)`. The companion
+  music is on mpv's own cubic curve, far quieter at a low volume: a cue
+  matches the video sound, not it.
+- **Together.** At most 4 sounds at once: a fifth stops the oldest. Every
+  process is reaped (one that will not stop is killed after 1 s) and the
+  client's shutdown ends any still running; if the client dies, the
+  silent stream's pipe closes and `pacat` ends with it.
+- A file missing when its moment comes is skipped and logged once
+  (`sound_file_missing`). Without `paplay` or `pacat` nothing plays,
+  `sprite_sound_unavailable` is logged once at start, and the status
+  reports `"sprite_sound": 0`.
+
 ## Audio Visualizer
 
 When an audio playlist plays, the renderer overlays a Butterchurn
@@ -1845,6 +1923,7 @@ These can be set in the service file or shell environment.
   modes the TV's EDID still exposes.
 - `PIFRAME_COMPANION_MPV_BIN` (default `mpv`) - sidecar binary for the audio companion
 - `PIFRAME_COMPANION_MPV_SOCKET` (default `/tmp/piframe_companion_mpv.sock`)
+- `PIFRAME_SOUND_LEAD_MS` (default `80`) - how long before its moment a scripted creature's sound starts its `paplay`
 
 ### Self-update
 

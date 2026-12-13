@@ -19,6 +19,7 @@ flowchart LR
     piframe_client("Frame client")
     piframe_cec("TV power<br/>HDMI-CEC")
     frame_music("Music player")
+    sound_effects("Creature sounds")
     kiosk("Chromium kiosk<br/>cage")
     wayvnc("wayvnc<br/>5900")
   end
@@ -27,12 +28,14 @@ flowchart LR
   end
   tv("TV")
   piframe_client -->|"IPC"| frame_music
+  piframe_client -->|"Runs"| sound_effects
   wayvnc -->|"Wayland"| kiosk
   piframe_client -->|"SMB"| nas_media
   piframe_client -.->|"Git pull"| github
   kiosk -->|"SMB"| nas_media
   kiosk -.->|"HTTPS"| planespotters
   frame_music -->|"SMB"| nas_media
+  sound_effects -->|"SMB"| nas_media
   piframe_cec -->|"HDMI-CEC"| tv
   piframe_cec -->|"MQTT"| mosquitto
   piframe_client <-->|"State, events"| kiosk
