@@ -3106,6 +3106,20 @@ class SpriteSound:
         )
 
 
+def _adopt_saved_levels(companion: Any, renderer: Any) -> None:
+    """Start the companion music where the frame's own volume and mute were
+    saved (the renderer loads them from the client's settings when it is
+    made), instead of at the companion's default. A volume of 0 counts as
+    muted, as a volume command does. Junk leaves the companion as it was."""
+    try:
+        volume = float(renderer._last_volume)
+        muted = bool(renderer._last_mute)
+    except (AttributeError, TypeError, ValueError):
+        return
+    companion.set_volume(volume)
+    companion.set_muted(muted or volume <= 0)
+
+
 class _BrowserEventState:
     """Thread-safe holder for the latest events the browser pushes back to
     Python. Tracks slideshow index + paused flag so the status payload to
@@ -3310,10 +3324,13 @@ class PiFrameClient:
         # heartbeat. Fed by _handle_time_pong; sent by _clock_ping_loop.
         self.clock = ClockSync()
         self.companion_mpv = MpvCompanion(self.clock)
+        # The music starts where the frame's volume and mute were saved.
+        # (It used to start every client start at 75, whatever the frame
+        # had saved and reported, until the next volume command.)
+        _adopt_saved_levels(self.companion_mpv, self.renderer)
         # A scripted creature's timed sounds, at the frame's own volume
         # and mute: the renderer's, which are saved across restarts and are
-        # what the status reports (the companion's start at 75 on every
-        # client start, whatever was saved).
+        # what the status reports.
         self.sprite_sound = SpriteSound(
             lambda: (float(self.renderer._last_volume), bool(self.renderer._last_mute))
         )
