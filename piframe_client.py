@@ -306,6 +306,19 @@ SPRITE_CUE_MAX_GAIN = 2.0
 # frame plays a scripted creature's cues. The manager sends cues only to a
 # frame that says so.
 SPRITE_SOUND = 1
+# A scripted creature's `tricks`: timed mischief the PAGE plays on the
+# picture it shows (a `tilt` knocks it crooked about the middle of its top
+# edge for `hold` seconds). At most this many per entity (the first ones),
+# `deg` within +-SPRITE_TRICK_MAX_DEG and never 0, `hold` within
+# SPRITE_TRICK_MIN_HOLD_S..SPRITE_TRICK_MAX_HOLD_S.
+SPRITE_TRICKS_MAX = 8
+SPRITE_TRICK_KINDS = ("tilt",)
+SPRITE_TRICK_MAX_DEG = 15.0
+SPRITE_TRICK_MIN_HOLD_S = 1.0
+SPRITE_TRICK_MAX_HOLD_S = 120.0
+# Reported in the status: this frame plays a scripted creature's tricks.
+# The manager sends tricks only to a frame that says so.
+SPRITE_TRICKS = 1
 # The cue player (SpriteSound). Each sound is its own `paplay`, started this
 # long before its moment: what `paplay` takes from start to sound with the
 # sink awake (measured on a frame: a 0.10 s file runs 0.227 s start to exit).
@@ -4432,6 +4445,11 @@ class PiFrameClient:
             cues = PiFrameClient._extract_sprite_cues(entity_id, raw.get("cues"))
             if cues:
                 entity_payload["cues"] = cues
+            # Its tricks on the picture: unlike cues, these stay on the
+            # entity, since the page owns the picture and plays them.
+            tricks = PiFrameClient._extract_sprite_tricks(entity_id, raw.get("tricks"))
+            if tricks:
+                entity_payload["tricks"] = tricks
         return entity_payload
 
     @staticmethod
@@ -4665,6 +4683,50 @@ class PiFrameClient:
                 continue
             cues.append({"t": t, "url": url, "gain": min(SPRITE_CUE_MAX_GAIN, max(0.0, gain))})
         return cues
+
+    @staticmethod
+    def _extract_sprite_tricks(entity_id: str, raw: Any) -> List[Dict[str, Any]]:
+        """Return a scripted creature's tricks, [{t, kind, deg, hold}].
+
+        Each trick is {t: epoch seconds on the segments' clock, kind: one of
+        SPRITE_TRICK_KINDS ("tilt"), deg: how far the picture ends up
+        turned, clockwise when more than 0, within +-SPRITE_TRICK_MAX_DEG
+        and never 0, hold: seconds it stays crooked from t, within
+        SPRITE_TRICK_MIN_HOLD_S..SPRITE_TRICK_MAX_HOLD_S}. A bad trick is
+        dropped alone (`sprite_trick_invalid`), never the entity; past
+        SPRITE_TRICKS_MAX only the first ones are kept; other keys are not
+        passed on."""
+        if raw is None:
+            return []
+        if not isinstance(raw, list):
+            _log("sprite_trick_invalid", id=entity_id, reason="tricks_not_list")
+            return []
+        if len(raw) > SPRITE_TRICKS_MAX:
+            _log("sprite_trick_invalid", id=entity_id, reason="tricks_too_many", count=len(raw), max=SPRITE_TRICKS_MAX)
+            raw = raw[:SPRITE_TRICKS_MAX]
+        tricks: List[Dict[str, Any]] = []
+        for k, trick in enumerate(raw):
+            reason = None
+            if not isinstance(trick, dict):
+                reason = "trick_not_object"
+            else:
+                t = _finite_number(trick.get("t"))
+                kind = trick.get("kind")
+                deg = _finite_number(trick.get("deg"))
+                hold = _finite_number(trick.get("hold"))
+                if t is None:
+                    reason = "trick_t"
+                elif not isinstance(kind, str) or kind not in SPRITE_TRICK_KINDS:
+                    reason = "trick_kind"
+                elif deg is None or deg == 0 or abs(deg) > SPRITE_TRICK_MAX_DEG:
+                    reason = "trick_deg"
+                elif hold is None or not SPRITE_TRICK_MIN_HOLD_S <= hold <= SPRITE_TRICK_MAX_HOLD_S:
+                    reason = "trick_hold"
+            if reason is not None:
+                _log("sprite_trick_invalid", id=entity_id, trick=k, reason=reason)
+                continue
+            tricks.append({"t": t, "kind": kind, "deg": deg, "hold": hold})
+        return tricks
 
     @classmethod
     def _extract_sprite_show(cls, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -5145,6 +5207,9 @@ class PiFrameClient:
                 # And plays a scripted creature's sound cues (while paplay
                 # and pacat are installed).
                 "sprite_sound": SPRITE_SOUND if self.sprite_sound.available else 0,
+                # And plays a scripted creature's tricks on the picture
+                # (the page does: a tilt knocks the picture crooked).
+                "sprite_tricks": SPRITE_TRICKS,
                 # What videos this screen plays: the manager doesn't send
                 # it the ones it can't (see VIDEO_PLAYABLE_EXTENSIONS).
                 "video_support": _video_support(),

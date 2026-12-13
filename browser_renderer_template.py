@@ -543,6 +543,8 @@ def render_browser_html(
         html: document.getElementById("html0"),
         // The moving picture on this stage (prepareMoving), or null.
         moving: null,
+        // The tilt on this stage (trickTiltStart), or null.
+        trick: null,
       }},
       {{
         root: document.getElementById("stage1"),
@@ -552,6 +554,8 @@ def render_browser_html(
         html: document.getElementById("html1"),
         // The moving picture on this stage (prepareMoving), or null.
         moving: null,
+        // The tilt on this stage (trickTiltStart), or null.
+        trick: null,
       }},
     ];
     const playlistEl = document.getElementById("playlistName");
@@ -880,6 +884,7 @@ def render_browser_html(
 
     function resetStage(stage) {{
       movingRelease(stage);
+      trickReset(stage);
       if (stage.firstFrameWatchdog) {{
         window.clearTimeout(stage.firstFrameWatchdog);
         stage.firstFrameWatchdog = null;
@@ -930,6 +935,7 @@ def render_browser_html(
       if (nextIndex === -1) {{
         return;
       }}
+      if (stages[activeStageIndex] !== stage) trickLeave(stages[activeStageIndex]);
       stages[activeStageIndex].root.classList.remove("active");
       stage.root.classList.add("active");
       activeStageIndex = nextIndex;
@@ -4125,6 +4131,252 @@ def render_browser_html(
       spriteViewportH = window.innerHeight;
     }}, {{ passive: true }});
 
+    /* ================================================================
+       A scripted creature's tricks on the picture - entity.tricks.
+       ----------------------------------------------------------------
+       Up to 8 per scripted entity (the client checked each), each
+       {{t, kind, deg, hold}} with t on the SAME shifted clock as its beats
+       (wall clock + latency_ms/1000). The only kind is "tilt": the still
+       picture on screen, with its backdrop, as one thing, is knocked to
+       `deg` (clockwise when more than 0) about the middle of its top edge
+       as the viewer sees it, like a framed picture on one nail: at t it
+       swings there in about half a second, a little past and back; it
+       stays until t + hold; then it swings back to straight in 1.5 s,
+       past straight and back, smaller each time.
+
+       What turns is the active stage's root (.stage): it holds exactly
+       the backdrop and the picture (or the moving picture's video), it
+       carries no transform of its own (only the opacity of the
+       cross-fade), and it is an ancestor of neither the sprite layer, the
+       banner nor the OSD, so those stay upright and in place. The
+       picture's own translate / rotate() for the mount and the
+       backdrop's scale stay on their own elements, inside the turned
+       box, untouched. The pivot is worked out from the picture's fitted
+       size and the mount rotation (no layout read): the top middle of
+       the picture in the viewer's upright. The corners the turn uncovers
+       show the page's own background.
+
+       Cheapness: the motion is one Web Animation of `transform` on that
+       element (the compositor runs it; no script per frame), its
+       keyframes sampled once when it starts. A trick waiting for its t
+       holds one timeout for the earliest; none waits, no timer. A cast
+       without tricks costs one pass over its entities when it is read.
+
+       Rules (the same on every kind of screen):
+       - Once: a trick is (entity id, t, kind); one waiting, started or
+         done is never started again when the same show comes again.
+       - Late: one whose t is more than 0.5 s past when its cast is read
+         is skipped.
+       - Dropped: one not started when a cast arrives without it (or
+         without its entity, or no cast at all: sprite_stop), or whose
+         entity's `until` passed first.
+       - Only a still picture: a video, a page or nothing on screen at t
+         skips it, never started late.
+       - Outlives him: one that has started runs on whatever the cast
+         does next.
+       - Content change: when another stage takes the screen the trick is
+         over; the outgoing picture stays as it was while it fades out and
+         is straightened when its stage is reset. The new content is
+         straight.
+       - One at a time: a new tilt replaces the one on, swinging from
+         where the picture is.
+       ================================================================ */
+    const TRICK_LATE_S = 0.5;
+    const TRICK_KNOCK_S = 0.8;
+    const TRICK_SWING_S = 1.5;
+    const TRICK_STEP_S = 1 / 40;
+    // The knock: an underdamped spring, about 13% past `deg` at 0.29 s and
+    // settled by half a second.
+    const TRICK_KNOCK_DAMP = 7.15;
+    const TRICK_KNOCK_FREQ = 10.86;
+    // The swing back: let go from rest, a pendulum dying away (40% past
+    // straight on the first swing), landing exactly straight at 1.5 s.
+    const TRICK_SWING_DAMP = 3.0;
+    const TRICK_SWING_FREQ = 10.5;
+    // Every trick seen by key -> its t, so a re-sent show starts nothing
+    // twice; forgotten once long past.
+    const trickSeen = new Map();
+    // Tricks waiting for their t, in time order: {{key, t, deg, hold, until,
+    // latencyS}}.
+    let trickWaiting = [];
+    let trickTimer = null;
+
+    function trickKnock(e) {{
+      // 0 at the knock, 1 at rest at `deg` (past 1 on the way).
+      if (e >= TRICK_KNOCK_S) return 1;
+      const env = Math.exp(-TRICK_KNOCK_DAMP * e);
+      return 1 - env * (Math.cos(TRICK_KNOCK_FREQ * e) +
+        (TRICK_KNOCK_DAMP / TRICK_KNOCK_FREQ) * Math.sin(TRICK_KNOCK_FREQ * e));
+    }}
+
+    function trickAngle(rec, e) {{
+      // The picture's turn (degrees) e seconds after the trick's t.
+      if (e <= 0) return rec.a0;
+      if (e < rec.hold) return rec.a0 + (rec.deg - rec.a0) * trickKnock(e);
+      const u = e - rec.hold;
+      if (u >= TRICK_SWING_S) return 0;
+      const a = rec.a0 + (rec.deg - rec.a0) * trickKnock(rec.hold);
+      const w = 1 - Math.pow(u / TRICK_SWING_S, 3);
+      return a * w * Math.exp(-TRICK_SWING_DAMP * u) * (Math.cos(TRICK_SWING_FREQ * u) +
+        (TRICK_SWING_DAMP / TRICK_SWING_FREQ) * Math.sin(TRICK_SWING_FREQ * u));
+    }}
+
+    function trickNowS(latencyS) {{
+      return Date.now() / 1000 + latencyS;
+    }}
+
+    function spriteTricksRead(cast) {{
+      // Run once per cast read from its file (or cleared), never per frame.
+      const nowS = Date.now() / 1000;
+      const latencyRaw = cast ? Number(cast.latency_ms) : NaN;
+      const latencyS = isFinite(latencyRaw) ? latencyRaw / 1000 : 0;
+      const shiftedS = nowS + latencyS;
+      const waitingKeys = new Set(trickWaiting.map((w) => w.key));
+      const next = [];
+      const list = cast && Array.isArray(cast.entities) ? cast.entities : [];
+      for (let i = 0; i < list.length; i++) {{
+        const ent = list[i];
+        if (!ent || typeof ent.id !== "string" || !ent.id || !Array.isArray(ent.tricks)) continue;
+        if (!ent.motion || ent.motion.mode !== "script" || spriteEnded(ent, nowS)) continue;
+        for (let j = 0; j < ent.tricks.length && j < 8; j++) {{
+          const tr = ent.tricks[j];
+          // The client checked every trick; this only keeps junk from throwing.
+          if (!tr || tr.kind !== "tilt") continue;
+          const t = spriteNum(tr.t);
+          const deg = spriteNum(tr.deg);
+          const hold = spriteNum(tr.hold);
+          if (!isFinite(t) || !(Math.abs(deg) > 0 && Math.abs(deg) <= 15) || !(hold >= 1 && hold <= 120)) continue;
+          const key = ent.id + "|" + t + "|" + tr.kind;
+          if (trickSeen.has(key) && !waitingKeys.has(key)) continue;
+          if (!waitingKeys.has(key) && t < shiftedS - TRICK_LATE_S) {{
+            trickSeen.set(key, t);
+            continue;
+          }}
+          if (next.some((w) => w.key === key)) continue;
+          trickSeen.set(key, t);
+          next.push({{ key, t, deg, hold, until: ent.until, latencyS }});
+        }}
+      }}
+      // A waiting trick the new cast does not carry is dropped, and may
+      // come back as new in a later one.
+      const kept = new Set(next.map((w) => w.key));
+      for (const key of waitingKeys) {{
+        if (!kept.has(key)) trickSeen.delete(key);
+      }}
+      for (const [key, t] of trickSeen) {{
+        if (t < shiftedS - 600 && !kept.has(key)) trickSeen.delete(key);
+      }}
+      next.sort((a, b) => a.t - b.t);
+      trickWaiting = next;
+      trickArm();
+    }}
+
+    function trickArm() {{
+      if (trickTimer !== null) {{
+        window.clearTimeout(trickTimer);
+        trickTimer = null;
+      }}
+      if (!trickWaiting.length) return;
+      const first = trickWaiting[0];
+      const delayMs = Math.max(0, (first.t - trickNowS(first.latencyS)) * 1000);
+      trickTimer = window.setTimeout(trickDue, delayMs);
+    }}
+
+    function trickDue() {{
+      trickTimer = null;
+      while (trickWaiting.length) {{
+        const rec = trickWaiting[0];
+        const shiftedS = trickNowS(rec.latencyS);
+        // A timeout may fire a hair early: anything within 4 ms is due.
+        if (rec.t > shiftedS + 0.004) break;
+        trickWaiting.shift();
+        const gone = typeof rec.until === "number" && Date.now() / 1000 >= rec.until;
+        if (!gone) trickTiltStart(rec, Math.max(0, shiftedS - rec.t));
+      }}
+      trickArm();
+    }}
+
+    function trickStillStage() {{
+      // The active stage when it shows a still picture (a moving picture
+      // counts: it is a picture that now and then moves), else null.
+      const stage = getActiveStage();
+      if (!stage || !stage.root.classList.contains("active")) return null;
+      if (stage.moving) return stage;
+      if (stage.image.style.display === "block" && stage.video.style.display !== "block" &&
+          stage.html.style.display !== "block") return stage;
+      return null;
+    }}
+
+    function trickPivot(stage) {{
+      // The top middle of the picture as the viewer sees it, in the
+      // stage's (viewport) pixels: the picture is centered, sized by
+      // fitMedia, and turned by the mount's rotate(), so its "up" is that
+      // rotation of the screen's up.
+      const el = stage.moving ? stage.video : stage.image;
+      const vw = window.innerWidth || 1;
+      const vh = window.innerHeight || 1;
+      const rot = (({rotation_degrees} % 360) + 360) % 360;
+      const swap = (rot === 90 || rot === 270);
+      let h = parseFloat(el.style.height);
+      if (!(h > 0)) h = swap ? vw : vh;
+      const r = rot * Math.PI / 180;
+      const x = vw / 2 + (h / 2) * Math.sin(r);
+      const y = vh / 2 - (h / 2) * Math.cos(r);
+      return x.toFixed(1) + "px " + y.toFixed(1) + "px";
+    }}
+
+    function trickTiltStart(rec, elapsedS) {{
+      const stage = trickStillStage();
+      if (!stage || elapsedS >= rec.hold) return;
+      // One at a time: from where the picture is now.
+      let a0 = 0;
+      const on = stage.trick;
+      if (on && on.anim && on.anim.playState !== "finished") {{
+        a0 = trickAngle(on, trickNowS(on.latencyS) - on.t);
+        on.anim.cancel();
+      }} else {{
+        stage.root.style.transformOrigin = trickPivot(stage);
+      }}
+      const tilt = {{ t: rec.t, deg: rec.deg, hold: rec.hold, latencyS: rec.latencyS, a0, anim: null }};
+      const total = rec.hold + TRICK_SWING_S;
+      const frames = [];
+      const push = (e) => frames.push({{
+        offset: Math.min(1, e / total),
+        transform: "rotate(" + trickAngle(tilt, e).toFixed(3) + "deg)"
+      }});
+      frames.push({{ offset: 0, transform: "rotate(" + a0.toFixed(3) + "deg)" }});
+      const knockEnd = Math.min(TRICK_KNOCK_S, rec.hold);
+      for (let e = TRICK_STEP_S; e < knockEnd; e += TRICK_STEP_S) push(e);
+      push(rec.hold);
+      for (let u = TRICK_STEP_S; u < TRICK_SWING_S; u += TRICK_STEP_S) push(rec.hold + u);
+      frames.push({{ offset: 1, transform: "rotate(0deg)" }});
+      const anim = stage.root.animate(frames, {{ duration: total * 1000, fill: "none" }});
+      anim.currentTime = elapsedS * 1000;
+      tilt.anim = anim;
+      stage.trick = tilt;
+      anim.onfinish = () => {{
+        if (stage.trick !== tilt) return;
+        stage.trick = null;
+        stage.root.style.transformOrigin = "";
+      }};
+    }}
+
+    function trickLeave(stage) {{
+      // Another stage took the screen: this one's trick is over; it holds
+      // where it is while it fades out.
+      const on = stage && stage.trick;
+      if (on && on.anim && on.anim.playState === "running") on.anim.pause();
+    }}
+
+    function trickReset(stage) {{
+      // The stage is being cleared: straight again, no trick on it.
+      const on = stage.trick;
+      if (!on) return;
+      stage.trick = null;
+      if (on.anim) on.anim.cancel();
+      stage.root.style.transformOrigin = "";
+    }}
+
     function applyControl(control) {{
       if (!control) {{
         return;
@@ -4229,12 +4481,14 @@ def render_browser_html(
           if (state.sprite_seq === undefined || state.sprite_seq === null) {{
             spriteState = null;
             spriteSeq = state.sprite_seq;
+            spriteTricksRead(null);
           }} else {{
             try {{
               const spriteResponse = await fetch(`${{spriteUrl}}?ts=${{Date.now()}}`, {{ cache: "no-store" }});
               spriteState = await spriteResponse.json();
               spriteSeq = state.sprite_seq;
               spriteScriptWarm(spriteState);
+              spriteTricksRead(spriteState);
             }} catch (error) {{
               // The next poll reads it again; the last cast plays meanwhile.
             }}

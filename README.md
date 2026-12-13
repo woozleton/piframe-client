@@ -557,6 +557,55 @@ screen the creature is on at that moment; a frame plays every cue it gets:
   installed (0 otherwise); the manager sends cues only to a frame that says
   so
 
+**Tricks.** A scripted entity may also carry `tricks`, mischief it does to
+the picture this frame shows. The only kind is `tilt`: the picture (with
+its blurred backdrop, as one thing) is knocked crooked about the middle of
+its top edge, like a framed picture hanging from one nail, stays crooked
+for `hold` seconds and swings back. The manager puts a trick only in the
+copy of the entity for the screen the creature is on at that moment:
+
+```json
+"tricks": [ { "t": 1785300006.0, "kind": "tilt", "deg": 6, "hold": 20 } ]
+```
+
+- `t` is on the same clock as the beats' `t0` / `t1`; `deg` is how far the
+  picture ends up turned (more than 0 is clockwise, -15 to 15, never 0);
+  `hold` is the seconds it stays crooked counted from `t` (1 to 120)
+- 0 to 8 of them (`SPRITE_TRICKS_MAX`): past that only the first 8. A bad
+  trick (no finite `t`, a `kind` other than `tilt`, `deg` or `hold` not a
+  number or out of range, `deg` 0) is dropped alone, never the entity
+  (`sprite_trick_invalid`: `trick_not_object`, `trick_t`, `trick_kind`,
+  `trick_deg`, `trick_hold`, `tricks_not_list`, `tricks_too_many`). A
+  creature that is not scripted has no tricks
+- unlike cues, tricks stay on the cast the page reads: the page plays them,
+  since it owns the picture
+- at `t` the picture swings to `deg` in about half a second, a little past
+  it and back; it stays there until `t + hold`, then swings back to
+  straight in 1.5 s, past straight and back, smaller each time. The turn is
+  in the picture's own upright (on a screen whose content is turned for its
+  mount, "top" is the top the viewer sees), and the corners it uncovers
+  show the page's black background. The creatures, a flyover's banner, the
+  status banner and the OSD do not turn
+- only a still picture (a moving picture counts): when a video, a page or
+  nothing is on screen at `t` the trick is skipped, never started late. A
+  trick whose `t` is more than 0.5 s past when its cast is read is skipped
+- when what is on screen changes (the next slide, a video, a stop) the
+  trick is over: the new content is straight, with no swing (the outgoing
+  picture fades out as it was)
+- a tilt that has started runs its whole `hold` even after the creature
+  has left the cast (he runs off and the picture stays crooked); one not
+  started is dropped when a cast arrives without it or its creature, when
+  its creature's `until` passes first, or on `sprite_stop`
+- a trick is (entity id, `t`, `kind`): the same show arriving again never
+  starts it twice. One at a time: a new tilt replaces the one on, swinging
+  from where the picture is
+- the page turns the active stage (the box holding the backdrop and the
+  picture) with one Web Animation of its `transform`, run by the
+  compositor; nothing runs per frame in script, and no timer runs unless a
+  trick is waiting
+- the status reports `"sprite_tricks": 1`; the manager sends tricks only to
+  a frame that says so
+
 maps it with `scaleX = viewportWidth / window.w`,
 `scaleY = viewportHeight / window.h`, moves the element with
 `translate3d` (compositor path, no layout), and hides it while it does
@@ -566,7 +615,8 @@ not intersect this screen's window.
 touches no playback state at all - `playback_state`, the current video /
 slideshow and both clock-sync descriptors are left alone, so a slideshow
 keeps flipping underneath and the manager's schedule / companion guards
-see no change. The overlay also survives content changes and re-renders:
+see no change (a scripted creature's tilt turns the picture on screen
+but changes no playback state either). The overlay also survives content changes and re-renders:
 it lives in a file of its own (the state file's `sprite_seq` names its
 version), outside the renderer's re-render signature. Only `sprite_stop` clears it. A
 malformed command is dropped (logged as `sprite_show_invalid` with a
