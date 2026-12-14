@@ -311,13 +311,15 @@ SPRITE_SOUND = 1
 # picture it shows. Picture tricks move the picture (`tilt` knocks it
 # crooked about the middle of its top edge, `shake` jolts it, `drop` lets it
 # fall off its nail, `suck` pulls it into a point); marks are put on it
-# (`paint`, a splat on the picture) or on the screen's glass (`crack`). At
+# (`paint`, a splat on the picture) or on the screen's glass (`crack`), or
+# the screen loses its signal for a while (`signal`: black, a test card or
+# snow). At
 # most this many per entity (the first ones). `deg` within
 # +-SPRITE_TRICK_MAX_DEG and never 0; each kind's `hold` within its own
 # range (SPRITE_TRICK_HOLD_S); `x` / `y` shares of the screen as the viewer
 # sees it.
 SPRITE_TRICKS_MAX = 16
-SPRITE_TRICK_KINDS = ("tilt", "shake", "drop", "suck", "paint", "crack")
+SPRITE_TRICK_KINDS = ("tilt", "shake", "drop", "suck", "paint", "crack", "signal")
 SPRITE_TRICK_MAX_DEG = 15.0
 SPRITE_TRICK_MIN_HOLD_S = 1.0
 SPRITE_TRICK_MAX_HOLD_S = 120.0
@@ -328,14 +330,17 @@ SPRITE_TRICK_HOLD_S = {
     "suck": (1.0, 120.0),
     "paint": (1.0, 600.0),
     "crack": (1.0, 600.0),
+    "signal": (1.0, 600.0),
 }
+# A `signal` trick's looks; left out it is "black".
+SPRITE_TRICK_SIGNAL_LOOKS = ("black", "bars", "static")
 SPRITE_TRICK_SHAKE_AMOUNT = (0.2, 4.0)
 # (min, max, default when left out) of a mark's `size`, in screen widths.
 SPRITE_TRICK_SIZE = {"paint": (0.1, 1.0, 0.35), "crack": (0.2, 1.5, 0.6)}
 # Reported in the status: this frame plays a scripted creature's tricks,
-# every kind above (1 meant `tilt` only). The manager sends tricks only to a
-# frame that says so.
-SPRITE_TRICKS = 2
+# every kind above (1 meant `tilt` only, 2 every kind but `signal`). The
+# manager sends tricks only to a frame that says so.
+SPRITE_TRICKS = 3
 # The cue player (SpriteSound). Each sound is its own `paplay`, started this
 # long before its moment: what `paplay` takes from start to sound with the
 # sink awake (measured on a frame: a 0.10 s file runs 0.227 s start to exit).
@@ -4738,7 +4743,8 @@ class PiFrameClient:
         (clockwise when more than 0, within +-SPRITE_TRICK_MAX_DEG, never
         0); `shake` amount (percent of the screen's width, within
         SPRITE_TRICK_SHAKE_AMOUNT); `suck` x, y; `paint` x, y, color
-        ("#rrggbb", passed on lowercase), size; `crack` x, y, size. x and y
+        ("#rrggbb", passed on lowercase), size; `crack` x, y, size; `signal`
+        look (one of SPRITE_TRICK_SIGNAL_LOOKS, "black" when left out). x and y
         are shares of the screen (0 to 1); a left-out size takes its kind's
         default from SPRITE_TRICK_SIZE. A bad trick is dropped alone
         (`sprite_trick_invalid`), never the entity; past SPRITE_TRICKS_MAX
@@ -4795,6 +4801,11 @@ class PiFrameClient:
             if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
                 return "trick_color", None
             out["color"] = color.lower()
+        if kind == "signal":
+            look = trick.get("look", "black")
+            if not isinstance(look, str) or look not in SPRITE_TRICK_SIGNAL_LOOKS:
+                return "trick_look", None
+            out["look"] = look
         if kind in SPRITE_TRICK_SIZE:
             low, high, default = SPRITE_TRICK_SIZE[kind]
             size = _finite_number(trick["size"]) if "size" in trick else default

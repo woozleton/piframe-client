@@ -581,7 +581,8 @@ moment:
 | `drop` | `hold` (1 to 120) | picture trick: it comes off its nail and falls straight down out of the screen (about 0.6 s, speeding up; the page's dark background shows), stays gone until `t + hold`, then is drawn back up into place (about 1 s, one small settle) |
 | `suck` | `x`, `y`, `hold` (1 to 120) | picture trick: it is pulled into the point, narrowing toward it, stretching and shrinking into it with a slight twist (about 0.8 s, slow then fast), stays gone until `t + hold`, then bursts back out of the point (about 0.5 s, a little too big, then to rest) |
 | `paint` | `x`, `y`, `color` (`#rrggbb`), `size` (0.1 to 1, 0.35 when left out), `hold` (1 to 600) | mark on the picture: a splat of thick wet paint, its blobby middle `size` screen-widths across, fingers and drops flung round it, drips that run down for about 4 s; it moves with a picture trick, sits under the creatures and goes when what is on screen changes; up to 8 at once (a ninth takes the oldest's place) |
-| `crack` | `x`, `y`, `size` (0.2 to 1.5, 0.6 when left out), `hold` (1 to 600) | mark on the glass: a short white flash, then a dozen long jagged cracks reaching about `size` screen-widths out, with branches and a tight web round the point, bright lines with a dark twin beside each so they show on any picture; above everything the page draws (the creatures, the banners, the OSD), it does not move with the picture, shows over a video too and stays when what is on screen changes; up to 6 at once (a seventh takes the oldest's place) |
+| `crack` | `x`, `y`, `size` (0.2 to 1.5, 0.6 when left out), `hold` (1 to 600) | mark on the glass: a short white flash, then a dozen long jagged cracks reaching about `size` screen-widths out, with branches and a tight web round the point, bright lines with a dark twin beside each so they show on any picture; above everything the page draws (the creatures, the banners, the OSD), it does not move with the picture, shows over a video too and stays when what is on screen changes; up to 6 at once (a seventh takes the oldest's place). The bigger it is the worse it looks: about twice the line weight at 1.5 as at 0.5, more rays and branches, a bigger web and bruise, and from about 0.7 black ink bleeding from the point (from 1.1 a few dead columns of coloured pixels too) |
+| `signal` | `look` (`black`, `bars` or `static`; `black` when left out), `hold` (1 to 600) | mark on the screen: it loses its signal; whatever it shows flickers (a few quick uneven blinks over about half a second, the last one fading) and gives way to the look: `black`, `bars` (an old television's color test card: seven bars, a short row under them, a strip of dark blocks, a faint bright band drifting down) or `static` (snow, about 14 changes a second, faint bands drifting); it covers the picture, its paint, a video and everything else the screen shows except the creatures, the flyovers' banner and card and the cracks; it stays when what is on screen changes and through a `sprite_stop`; at `t + hold` the same blinks run the other way. One at a time: a `signal` that comes while one is on replaces its look and takes the later of the two ends |
 
 - `t` is on the same clock as the beats' `t0` / `t1`; `x` and `y` are
   shares of the screen as the viewer sees it (0 to 1, from its left and top
@@ -591,7 +592,7 @@ moment:
   a number or out of range, a `color` that is not `#rrggbb`) is dropped
   alone, never the entity (`sprite_trick_invalid`: `trick_not_object`,
   `trick_t`, `trick_kind`, `trick_deg`, `trick_amount`, `trick_x`,
-  `trick_y`, `trick_color`, `trick_size`, `trick_hold`, `tricks_not_list`,
+  `trick_y`, `trick_color`, `trick_look`, `trick_size`, `trick_hold`, `tricks_not_list`,
   `tricks_too_many`). Only the kind's own fields are passed on (`color`
   lowercase). A creature that is not scripted has no tricks
 - unlike cues, tricks stay on the cast the page reads: the page plays them,
@@ -600,13 +601,13 @@ moment:
   comes from its own numbers (the entity id, `t`, `x`, `y`), so the same
   trick always looks the same
 - only a still picture (a moving picture counts), for every kind but the
-  crack: when a video, a page or nothing is on screen at `t` the trick is
+  crack and the signal: when a video, a page or nothing is on screen at `t` the trick is
   skipped, never started late. A trick whose `t` is more than 0.5 s past
   when its cast is read is skipped
 - when what is on screen changes (the next slide, a video, a stop) a
   picture trick is over and the paint goes: the new content is straight and
   clean, with no swing (the outgoing picture fades out as it was, paint and
-  all). A crack stays
+  all). A crack and a signal stay
 - a trick that has started runs its whole `hold` even after the creature
   has left the cast (he runs off and the picture stays crooked, the paint
   wet, the glass cracked); one not started is dropped when a cast arrives
@@ -617,12 +618,15 @@ moment:
 - layers: a picture trick moves the active stage (the box holding the
   backdrop and the picture) with one Web Animation of its `transform`, run
   by the compositor; paint is drawn in a layer inside that box; cracks on a
-  layer of their own above everything else. Marks are inline SVG made by
+  layer of their own above everything else; the signal is one sheet above
+  the picture and below the creatures (its blinks animate only its
+  opacity; the snow is one small noise tile made once, moved in steps by
+  the compositor). Marks are inline SVG made by
   the page (a few paths each; nothing fetched), and only a mark's landing,
   its drips and its fade animate. Nothing runs per frame in script, and no
   timer runs unless a trick is waiting or a mark is on screen
-- the status reports `"sprite_tricks": 2` (every kind above; 1 meant
-  `tilt` only); the manager sends tricks only to a frame that says so, and
+- the status reports `"sprite_tricks": 3` (every kind above; 1 meant
+  `tilt` only, 2 every kind but `signal`); the manager sends tricks only to a frame that says so, and
   only the kinds it says it plays
 
 maps it with `scaleX = viewportWidth / window.w`,

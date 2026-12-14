@@ -1,6 +1,6 @@
 """A scripted creature's tricks on the picture: the extractor keeps the good ones (a bad trick dropped alone, at most 16,
 never on a creature that isn't scripted) and, unlike cues, leaves them on the entity the page gets: the page plays
-them, since it owns the picture. The status says so with `sprite_tricks: 2` (every kind, not only the tilt)."""
+them, since it owns the picture. The status says so with `sprite_tricks: 3` (every kind, `signal` too)."""
 from __future__ import annotations
 
 import json
@@ -194,7 +194,7 @@ def test_tricks_reach_the_page_and_never_the_sound_player():
 
 
 def test_the_status_says_this_frame_plays_tricks():
-    assert piframe_client.SPRITE_TRICKS == 2
+    assert piframe_client.SPRITE_TRICKS == 3
     source = Path(piframe_client.__file__).read_text(encoding="utf-8")
     assert '"sprite_tricks": SPRITE_TRICKS,' in source
     # Beside sprite_sound.
@@ -330,3 +330,78 @@ def test_sixteen_of_every_kind_reach_the_page_in_order():
     sent = page["entities"][0]["tricks"]
     assert [tr["t"] for tr in sent] == [T + i for i in range(16)]
     assert [tr["kind"] for tr in sent] == [kinds[i % len(kinds)] for i in range(16)]
+
+
+# Version 3: signal, the screen losing its signal for a while (its look and its hold).
+
+def _signal(**change):
+    trick = {"t": T + 6, "kind": "signal", "look": "bars", "hold": 8}
+    for key, value in change.items():
+        if value is _DROP:
+            del trick[key]
+        else:
+            trick[key] = value
+    return trick
+
+
+@pytest.mark.parametrize("look", ["black", "bars", "static"])
+def test_a_signal_is_kept_with_only_its_look_and_hold(look):
+    entity = _extract(_entity([_signal(look=look, x=0.5, y=0.5, size=1, deg=8, extra="x")]))
+    assert entity["tricks"] == [{"t": T + 6, "kind": "signal", "look": look, "hold": 8.0}]
+
+
+def test_a_signal_without_a_look_is_black():
+    entity = _extract(_entity([_signal(look=_DROP)]))
+    assert entity["tricks"] == [{"t": T + 6, "kind": "signal", "look": "black", "hold": 8.0}]
+
+
+@pytest.mark.parametrize("hold", [1, 600, 37.5])
+def test_the_edges_of_a_signal_hold_are_kept(hold):
+    entity = _extract(_entity([_signal(hold=hold)]))
+    assert entity["tricks"][0]["hold"] == hold
+
+
+SIGNAL_BAD = {
+    "hold_missing": (_signal(hold=_DROP), "trick_hold"),
+    "hold_short": (_signal(hold=0.9), "trick_hold"),
+    "hold_long": (_signal(hold=600.5), "trick_hold"),
+    "hold_text": (_signal(hold="8"), "trick_hold"),
+    "hold_bool": (_signal(hold=True), "trick_hold"),
+    "hold_null": (_signal(hold=None), "trick_hold"),
+    "hold_nan": (_signal(hold=float("nan")), "trick_hold"),
+    "look_unknown": (_signal(look="snow"), "trick_look"),
+    "look_upper": (_signal(look="BARS"), "trick_look"),
+    "look_null": (_signal(look=None), "trick_look"),
+    "look_number": (_signal(look=1), "trick_look"),
+    "look_empty": (_signal(look=""), "trick_look"),
+    "t_missing": (_signal(t=_DROP), "trick_t"),
+    "kind_old_name": (_signal(kind="dark"), "trick_kind"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(SIGNAL_BAD))
+def test_a_bad_signal_is_dropped_alone(name, capsys):
+    bad, reason = SIGNAL_BAD[name]
+    tricks = [V2_GOOD["crack"], bad, _signal(t=T + 20)]
+    entity = _extract(_entity(tricks))
+    assert entity is not None and entity["id"] == "elf"
+    assert entity["tricks"] == [V2_KEPT["crack"], {"t": T + 20, "kind": "signal", "look": "bars", "hold": 8.0}]
+    out = capsys.readouterr().out
+    assert "sprite_trick_invalid" in out and f"reason={reason}" in out and "trick=1" in out
+
+
+def test_a_signal_reaches_the_page():
+    calls = []
+    client = SimpleNamespace(
+        _extract_sprite_show=PiFrameClient._extract_sprite_show,
+        renderer=SimpleNamespace(set_sprite=calls.append),
+        sprite_sound=SimpleNamespace(update=lambda cues, latency_ms: None),
+    )
+    tricks = [V2_GOOD["crack"], _signal(t=T + 7, look="static"), _signal(t=T + 9, look=_DROP)]
+    PiFrameClient._handle_sprite_show(client, {}, _show([_entity(tricks)]))
+    (page,) = calls
+    assert page["entities"][0]["tricks"] == [
+        V2_KEPT["crack"],
+        {"t": T + 7, "kind": "signal", "look": "static", "hold": 8.0},
+        {"t": T + 9, "kind": "signal", "look": "black", "hold": 8.0},
+    ]

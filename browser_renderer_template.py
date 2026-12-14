@@ -512,6 +512,50 @@ def render_browser_html(
       top: 0;
       display: block;
     }}
+    /* The lost signal (a "signal" trick): one sheet over the stages, their
+       paint and the visualizer (z 4), under the creatures and the
+       flyovers' banner and card (z 30) and the glass (z 60). Black under
+       its look; the look (test card or snow) is drawn in a box turned to
+       the viewer's upright. The sheet's blinks animate only its opacity. */
+    .trick-signal {{
+      position: fixed;
+      inset: 0;
+      overflow: hidden;
+      background: #000;
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+      z-index: 20;
+    }}
+    .trick-signal-view {{
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      overflow: hidden;
+    }}
+    .trick-signal-view > div {{
+      position: absolute;
+    }}
+    .trick-bars-row {{
+      left: 0;
+      width: 100%;
+      display: flex;
+    }}
+    .trick-bars-row > i {{
+      flex: 1 1 0;
+      display: block;
+    }}
+    .trick-signal-band {{
+      left: 0;
+      top: 0;
+      width: 100%;
+      height: 34%;
+      will-change: transform;
+    }}
+    .trick-snow {{
+      will-change: transform;
+      background-repeat: repeat;
+    }}
     .trick-flash {{
       position: absolute;
       border-radius: 50%;
@@ -558,6 +602,9 @@ def render_browser_html(
        appended lazily by the sprite module) driven by the shared wall
        clock and drawn over whatever the stages are showing. Outside
        .frame so it stacks against the banner / OSD directly. -->
+  <!-- A scripted creature's "signal": the screen loses its signal, above
+       the picture and below the creatures. -->
+  <div id="trickSignal" class="trick-signal" aria-hidden="true"></div>
   <div id="spriteLayer" class="sprite-layer" aria-hidden="true"></div>
   <div id="banner" class="banner"></div>
   <div id="osd" class="osd">
@@ -4227,7 +4274,24 @@ def render_browser_html(
          screen-widths out. It lives on its own layer above everything
          the page draws (the creatures, the banners, the OSD), does not
          move with the picture, shows over a video too and stays when the
-         content changes. Up to 6.
+         content changes. Up to 6. The bigger it is the worse it looks:
+         its lines heavier (about twice the weight at 1.5 as at 0.5),
+         more rays and branches, a bigger web and bruise at the point,
+         and past 0.7 black ink bleeding from it (past 1.1 dead columns).
+       - "signal": the screen loses its signal. Whatever it shows flickers
+         (a few quick uneven blinks, about half a second, the last one
+         fading) and gives way to its `look`: "black", "bars" (an old
+         television's color test card, a faint bright band drifting down
+         it) or "static" (snow: one small seeded noise tile, made once,
+         tiled on a layer that jumps between offsets 14 times a second on
+         the compositor, a faint band drifting). One sheet above the
+         stages (their paint, a video, the visualizer) and below the
+         creatures, the flyovers' banner and card and the glass. It stays
+         when the content changes and through a sprite_stop; at t + hold
+         the same blinks run the other way and its look is taken down
+         (nothing runs once it is gone). One at a time: a signal that
+         comes while one is on replaces its look and takes the later of
+         the two ends.
        A mark lasts until t + hold, then fades in a second; past its cap
        the oldest goes. x and y are shares of the screen as the viewer
        sees it, and "down" is the viewer's down, whatever the mount's
@@ -4266,7 +4330,7 @@ def render_browser_html(
        - Dropped: one not started when a cast arrives without it (or
          without its entity, or no cast at all: sprite_stop), or whose
          entity's `until` passed first.
-       - Only a still picture (all but the crack): a video, a page or
+       - Only a still picture (all but the crack and the signal): a video, a page or
          nothing on screen at t skips it, never started late.
        - Outlives him: one that has started runs on whatever the cast
          does next (a sprite_stop leaves marks on screen too).
@@ -4290,7 +4354,7 @@ def render_browser_html(
     const TRICK_SWING_DAMP = 3.0;
     const TRICK_SWING_FREQ = 10.5;
     const TRICK_MAX = 16;
-    const TRICK_KINDS = ["tilt", "shake", "drop", "suck", "paint", "crack"];
+    const TRICK_KINDS = ["tilt", "shake", "drop", "suck", "paint", "crack", "signal"];
     // A picture trick that takes over eases out of the pose the one before
     // left the picture in over this long.
     const TRICK_BLEND_S = 0.25;
@@ -4313,6 +4377,30 @@ def render_browser_html(
     const trickCracks = [];
     const trickGlassEl = document.getElementById("trickGlass");
     let trickMarkSeq = 0;
+    // The lost signal: its sheet, when it comes back on (ms, Date.now()
+    // clock; null unless one is on), its timer and its running blink.
+    const TRICK_SIGNAL_LOOKS = ["black", "bars", "static"];
+    const trickSignalEl = document.getElementById("trickSignal");
+    let trickSignalEndMs = null;
+    let trickSignalTimer = null;
+    let trickSignalAnim = null;
+    let trickSignalLook = "";
+    // The snow's noise tile (a data URL), made once on first use.
+    let trickSnowTile = null;
+    const TRICK_SNOW_TILE = 256;
+    const TRICK_SNOW_JUMPS = 16;
+    const TRICK_SNOW_HZ = 14;
+    const TRICK_SIGNAL_BLINK_MS = 560;
+    // The blinks as the signal goes (opacity of the sheet): out, back,
+    // out longer, back dimmer, then the last one fading out. Coming back
+    // plays them backwards.
+    const TRICK_SIGNAL_BLINKS = [
+      {{ opacity: 0, offset: 0 }}, {{ opacity: 1, offset: 0.04 }}, {{ opacity: 1, offset: 0.11 }},
+      {{ opacity: 0.04, offset: 0.14 }}, {{ opacity: 0.04, offset: 0.25 }}, {{ opacity: 1, offset: 0.28 }},
+      {{ opacity: 1, offset: 0.41 }}, {{ opacity: 0.22, offset: 0.44 }}, {{ opacity: 0.3, offset: 0.52 }},
+      {{ opacity: 1, offset: 0.55 }}, {{ opacity: 1, offset: 0.6 }}, {{ opacity: 0.5, offset: 0.63, easing: "ease-in" }},
+      {{ opacity: 1, offset: 1 }},
+    ];
 
     function trickKnock(e) {{
       // 0 at the knock, 1 at rest at `deg` (past 1 on the way).
@@ -4355,6 +4443,10 @@ def render_browser_html(
         return inside(out.amount, 0.2, 4) && inside(hold, 0.2, 10) ? out : null;
       }}
       if (kind === "drop") return inside(hold, 1, 120) ? out : null;
+      if (kind === "signal") {{
+        out.look = tr.look === undefined ? "black" : tr.look;
+        return TRICK_SIGNAL_LOOKS.indexOf(out.look) >= 0 && inside(hold, 1, 600) ? out : null;
+      }}
       out.x = spriteNum(tr.x);
       out.y = spriteNum(tr.y);
       if (!inside(out.x, 0, 1) || !inside(out.y, 0, 1)) return null;
@@ -4439,6 +4531,7 @@ def render_browser_html(
       if (rec.kind === "tilt") trickTiltStart(rec, elapsedS);
       else if (rec.kind === "paint") trickPaintStart(rec, elapsedS);
       else if (rec.kind === "crack") trickCrackStart(rec, elapsedS);
+      else if (rec.kind === "signal") trickSignalStart(rec, elapsedS);
       else trickMoveStart(rec, elapsedS);
     }}
 
@@ -5000,13 +5093,19 @@ def render_browser_html(
       // twin beside it, so it shows on any picture.
       const rnd = trickRng(rec.eid + "|" + rec.t + "|" + rec.x + "|" + rec.y);
       const L = rec.size * v.w;
-      const u = Math.max(1, v.w / 1280);
+      // The weight follows the size: 1 at the default 0.6, about 0.9 at
+      // 0.5 and 1.8 at 1.5 (twice as heavy), so a bigger hit looks worse.
+      const heavy = Math.pow(rec.size / 0.6, 0.63);
+      const u = Math.max(1, v.w / 1280) * heavy;
       const line = (pts) => "M" + pts.map((q) => trickPx(q[0]) + " " + trickPx(q[1])).join("L");
       const thick = [];
       const thin = [];
       const fine = [];
       const rays = [];
-      const count = 11 + Math.floor(rnd() * 4);
+      // More rays and branches the bigger it is (11 to 14 at 0.6).
+      const count = Math.round(7 + 7 * rec.size) + Math.floor(rnd() * 4);
+      const branchChance = [Math.min(0.9, 0.3 + 0.5 * rec.size), Math.min(0.6, 0.22 * rec.size / 0.6),
+        Math.max(0, 0.45 * (rec.size - 0.8))];
       const turn = rnd() * Math.PI * 2;
       for (let i = 0; i < count; i++) {{
         const a = turn + (i + (rnd() - 0.5) * 0.7) * 2 * Math.PI / count;
@@ -5032,8 +5131,9 @@ def render_browser_html(
         thick.push(line(pts.slice(0, half + 1)));
         thin.push(line(pts.slice(half)));
         rays.push(pts);
-        for (let b = 0; b < 2; b++) {{
-          if (rnd() > (b === 0 ? 0.6 : 0.22)) continue;
+        for (let b = 0; b < 3; b++) {{
+          if (b === 2 && !branchChance[2]) break;
+          if (rnd() > branchChance[b]) continue;
           const k = 1 + Math.floor(rnd() * (steps - 2));
           let bd = dirs[k] + (rnd() < 0.5 ? -1 : 1) * (0.35 + 0.5 * rnd());
           let [bx, by] = pts[2 * k + 2];
@@ -5061,7 +5161,11 @@ def render_browser_html(
         return null;
       }};
       const order = rays.slice().sort((p1, p2) => Math.atan2(p1[1][1], p1[1][0]) - Math.atan2(p2[1][1], p2[1][0]));
-      const rings = [[0.015, 1], [0.03, 0.97], [0.065, 0.85], [0.11, 0.6], [0.17, 0.3]];
+      // The web round the point; a bigger hit adds wider, fuller rings.
+      const more = Math.max(0, rec.size - 0.6);
+      const rings = [[0.015, 1], [0.03, 0.97], [0.065, 0.85], [0.11, Math.min(0.9, 0.6 + 0.4 * more)],
+        [0.17, Math.min(0.8, 0.3 + 0.5 * more)]];
+      if (more > 0) rings.push([0.24, Math.min(0.6, 0.6 * more)], [0.33, Math.min(0.4, 0.4 * Math.max(0, rec.size - 0.9))]);
       for (const [share, chance] of rings) {{
         const rr = Math.max(8 * u, L * share);
         for (let i = 0; i < order.length; i++) {{
@@ -5073,7 +5177,8 @@ def render_browser_html(
           fine.push(line([q1, [(q1[0] + q2[0]) / 2 * bow, (q1[1] + q2[1]) / 2 * bow], q2]));
         }}
       }}
-      for (let i = 0; i < 9; i++) {{
+      const chips = Math.round(5 + 7 * rec.size);
+      for (let i = 0; i < chips; i++) {{
         const a = rnd() * Math.PI * 2;
         const r0 = L * 0.012 * rnd();
         const r1 = r0 + L * (0.008 + 0.018 * rnd());
@@ -5082,15 +5187,81 @@ def render_browser_html(
       }}
       const id = "trickCrack" + (++trickMarkSeq);
       const bruise = Math.max(16 * u, L * 0.07);
+      // A heavy hit breaks the panel under the glass too: a blot of black
+      // ink at the point (none at 0.7 or less, full at 1.5) with smaller
+      // blots round it, and from about 1.1 a few dead columns of colored
+      // pixels running the screen's height. Its own generator, so the
+      // lines above keep their shapes.
+      const ink = Math.min(1, Math.max(0, (rec.size - 0.7) / 0.8));
+      let inkSvg = "";
+      if (ink > 0) {{
+        const irnd = trickRng(rec.eid + "|" + rec.t + "|" + rec.x + "|" + rec.y + "|ink");
+        const blot = (cx, cy, R, n) => {{
+          const pts = [];
+          for (let i = 0; i < n; i++) {{
+            const a = (i + (irnd() - 0.5) * 0.6) * 2 * Math.PI / n;
+            const r = R * (irnd() < 0.2 ? 1.3 + 0.9 * irnd() : 0.55 + 0.5 * irnd());
+            pts.push([cx + Math.cos(a) * r, cy + Math.sin(a) * r]);
+          }}
+          return "<path d='" + trickBlobPath(pts) + "' fill='url(#" + id + "i)'/>";
+        }};
+        const R = L * 0.035 * (0.4 + 0.6 * ink);
+        // Dead pieces of the panel between the rays, ending at a crack
+        // line, darkest at the point (the ink's gradient is about it).
+        const reachInk = L * (0.035 + 0.045 * ink);
+        for (let i = 0; i < order.length; i++) {{
+          if (irnd() > 0.25 + 0.5 * ink) continue;
+          const a = order[i];
+          const b = order[(i + 1) % order.length];
+          const r1 = reachInk * (0.45 + 0.55 * irnd());
+          const r2 = reachInk * (0.45 + 0.55 * irnd());
+          const pts = [[0, 0]];
+          for (const f of [0.35, 0.7, 1]) pts.push(at(a, r1 * f));
+          const ea = pts[pts.length - 1];
+          const eb = at(b, r2);
+          if (pts.some((q) => !q) || !eb) continue;
+          // A ragged edge between the two rays: the ink seeping on.
+          const a1 = Math.atan2(ea[1], ea[0]);
+          let a2 = Math.atan2(eb[1], eb[0]);
+          if (a2 < a1) a2 += 2 * Math.PI;
+          if (a2 - a1 > Math.PI) continue;
+          for (let s = 1; s < 6; s++) {{
+            const f = s / 6;
+            const r = (r1 + (r2 - r1) * f) * (0.72 + 0.5 * irnd());
+            pts.push([Math.cos(a1 + (a2 - a1) * f) * r, Math.sin(a1 + (a2 - a1) * f) * r]);
+          }}
+          for (const f of [1, 0.7, 0.35]) pts.push(at(b, r2 * f));
+          if (pts.some((q) => !q)) continue;
+          inkSvg += "<path d='" + trickBlobPath(pts) + "' fill='url(#" + id + "w)'/>";
+        }}
+        inkSvg += blot(0, 0, R, 16);
+        const cols = rec.size >= 1.1 ? Math.round(1 + 4 * (rec.size - 1.1) / 0.4) : 0;
+        const hues = ["#ff2bd6", "#22e4ff", "#f4f4f4", "#3dff6a", "#ffe23d"];
+        const far = 2 * Math.max(v.vw, v.vh);
+        for (let i = 0; i < cols; i++) {{
+          const x = (irnd() - 0.5) * R * 3;
+          inkSvg += "<path d='M" + trickPx(x) + " " + trickPx(-far) + "V" + trickPx(far) + "' stroke='" +
+            hues[Math.floor(irnd() * hues.length)] + "' stroke-opacity='" + (0.55 + 0.35 * irnd()).toFixed(2) +
+            "' stroke-width='" + trickPx(Math.max(1, v.w / 1280) * (1 + 2 * irnd())) + "'/>";
+        }}
+      }}
       const paths = (widths) =>
         "<path d='" + thick.join("") + "' stroke-width='" + trickPx(widths[0]) + "'/>" +
         "<path d='" + thin.join("") + "' stroke-width='" + trickPx(widths[1]) + "'/>" +
         "<path d='" + fine.join("") + "' stroke-width='" + trickPx(widths[2]) + "'/>";
       return "<svg class='trick-crack' width='" + v.vw + "' height='" + v.vh + "'><defs><radialGradient id='" + id +
         "'><stop offset='0' stop-color='#fff' stop-opacity='0.7'/><stop offset='0.45' stop-color='#eef4ff' " +
-        "stop-opacity='0.25'/><stop offset='1' stop-color='#fff' stop-opacity='0'/></radialGradient></defs>" +
+        "stop-opacity='0.25'/><stop offset='1' stop-color='#fff' stop-opacity='0'/></radialGradient>" +
+        "<radialGradient id='" + id + "i'><stop offset='0' stop-color='#000' stop-opacity='0.97'/>" +
+        "<stop offset='0.62' stop-color='#07030d' stop-opacity='0.9'/><stop offset='0.85' stop-color='#1a0830' " +
+        "stop-opacity='0.55'/><stop offset='1' stop-color='#000' stop-opacity='0'/></radialGradient>" +
+        "<radialGradient id='" + id + "w' gradientUnits='userSpaceOnUse' cx='0' cy='0' r='" +
+        trickPx(Math.max(1, L * (0.035 + 0.045 * ink) * 1.1)) + "'><stop offset='0' stop-color='#000' " +
+        "stop-opacity='0.96'/><stop offset='0.5' stop-color='#05020a' stop-opacity='0.88'/><stop offset='0.8' " +
+        "stop-color='#1b0a2e' stop-opacity='0.5'/><stop offset='1' stop-color='#2a1040' stop-opacity='0'/>" +
+        "</radialGradient></defs>" +
         "<g transform='translate(" + trickPx(p[0]) + " " + trickPx(p[1]) + ") rotate(" + v.rot + ")'>" +
-        "<circle r='" + trickPx(bruise) + "' fill='url(#" + id + ")'/>" +
+        "<circle r='" + trickPx(bruise) + "' fill='url(#" + id + ")'/>" + inkSvg +
         "<g fill='none' stroke='rgba(0,0,0,0.6)' stroke-linejoin='round' stroke-linecap='round' transform='translate(" +
         trickPx(1.1 * u) + " " + trickPx(1.3 * u) + ")'>" + paths([3.6 * u, 2.6 * u, 2.0 * u]) + "</g>" +
         "<g fill='none' stroke='rgba(205,228,255,0.28)' stroke-linejoin='round' stroke-linecap='round'>" +
@@ -5112,7 +5283,7 @@ def render_browser_html(
       trickMarkPlace(trickCracks, TRICK_CRACK_MAX, el, null, rec, elapsedS);
       if (elapsedS > 0.3) return;
       // The hit: a short white flash at the point.
-      const size = v.w * (0.3 + 0.3 * Math.min(1, rec.size));
+      const size = v.w * (0.3 + 0.3 * rec.size);
       const flash = document.createElement("div");
       flash.className = "trick-flash";
       flash.style.left = trickPx(p[0] - size / 2) + "px";
@@ -5128,6 +5299,171 @@ def render_browser_html(
       pop.onfinish = () => {{
         if (flash.parentNode) flash.parentNode.removeChild(flash);
       }};
+    }}
+
+    function trickSnowMake() {{
+      // One small tile of television snow, made once from a seeded
+      // generator: grey grains, a little streaky along each line.
+      if (trickSnowTile !== null) return trickSnowTile;
+      trickSnowTile = "";
+      try {{
+        const n = TRICK_SNOW_TILE;
+        const canvas = document.createElement("canvas");
+        canvas.width = n;
+        canvas.height = n;
+        const ctx = canvas.getContext("2d");
+        const img = ctx.createImageData(n, n);
+        const rnd = trickRng("snow");
+        for (let y = 0; y < n; y++) {{
+          let prev = rnd();
+          for (let x = 0; x < n; x++) {{
+            const r = rnd();
+            prev = prev * 0.3 + r * 0.7;
+            const g = Math.max(0, Math.min(255, Math.round((prev - 0.5) * 1.6 * 255 + 116)));
+            const i = (y * n + x) * 4;
+            img.data[i] = g;
+            img.data[i + 1] = g;
+            img.data[i + 2] = g;
+            img.data[i + 3] = 255;
+          }}
+        }}
+        ctx.putImageData(img, 0, 0);
+        trickSnowTile = canvas.toDataURL("image/png");
+      }} catch (_) {{
+        trickSnowTile = "";
+      }}
+      return trickSnowTile;
+    }}
+
+    function trickSignalBand(view, background, seconds, delayS) {{
+      // A faint band drifting slowly down the screen, on the compositor.
+      const band = document.createElement("div");
+      band.className = "trick-signal-band";
+      band.style.background = background;
+      view.appendChild(band);
+      band.animate([{{ transform: "translateY(-100%)" }}, {{ transform: "translateY(300%)" }}],
+        {{ duration: seconds * 1000, delay: -delayS * 1000, iterations: Infinity }});
+    }}
+
+    function trickSignalShow(look) {{
+      // Puts up the look (black needs nothing but the sheet), in a box the
+      // size of the screen as the viewer sees it, turned upright to them.
+      trickSignalLook = look;
+      trickSignalEl.innerHTML = "";
+      if (look === "black") return;
+      const v = trickView();
+      const view = document.createElement("div");
+      view.className = "trick-signal-view";
+      view.style.width = v.w + "px";
+      view.style.height = v.h + "px";
+      view.style.transform = "translate(-50%, -50%) rotate(" + v.rot + "deg)";
+      if (look === "bars") {{
+        // An old television's test card, simplified: seven bars, a short
+        // row of their opposites, a strip of dark blocks (the bottom
+        // blocks' widths in 28ths, the bars being 4 each).
+        const row = (top, height, cells) => "<div class='trick-bars-row' style='top:" + top + "%;height:" + height +
+          "%'>" + cells.map((c) => "<i style='background:" + c[0] + ";flex-grow:" + c[1] + "'></i>").join("") +
+          "</div>";
+        const bars = ["#bfbfbf", "#bfbf00", "#00bfbf", "#00bf00", "#bf00bf", "#bf0000", "#0000bf"];
+        const under = ["#0000bf", "#131313", "#bf00bf", "#131313", "#00bfbf", "#131313", "#bfbfbf"];
+        view.innerHTML = row(0, 67, bars.map((c) => [c, 1])) + row(67, 8, under.map((c) => [c, 1])) +
+          row(75, 25, [["#00214c", 5], ["#f2f2f2", 5], ["#32006a", 5], ["#131313", 5], ["#090909", 1.333],
+            ["#131313", 1.333], ["#1d1d1d", 1.334], ["#131313", 4]]) +
+          // A tube's lines and its darker corners.
+          "<div style='inset:0;background:repeating-linear-gradient(0deg,rgba(0,0,0,0.14) 0,rgba(0,0,0,0.14) 1px," +
+          "rgba(0,0,0,0) 1px,rgba(0,0,0,0) 3px)'></div>" +
+          "<div style='inset:0;background:radial-gradient(ellipse at center,rgba(0,0,0,0) 55%,rgba(0,0,0,0.38) 100%)'></div>";
+        trickSignalBand(view, "linear-gradient(rgba(255,255,255,0),rgba(255,255,255,0.1),rgba(255,255,255,0))", 7, 2);
+      }} else {{
+        // Snow: the tile, tiled over a layer a tile bigger than the screen
+        // (it starts a tile up and left), jumped between seeded offsets TRICK_SNOW_HZ times a
+        // second (a stepped transform: the compositor moves it; it is
+        // never redrawn).
+        // (A grain is about a 480th of the screen's width, an old tube's
+        // own: 2 px on a 1080 px screen, so it reads from across a room.)
+        const scale = Math.max(1, Math.round(v.w / 480));
+        const span = TRICK_SNOW_TILE * scale;
+        const snow = document.createElement("div");
+        snow.className = "trick-snow";
+        snow.style.left = -span + "px";
+        snow.style.top = -span + "px";
+        snow.style.width = (v.w + span) + "px";
+        snow.style.height = (v.h + span) + "px";
+        snow.style.backgroundImage = "url(" + trickSnowMake() + ")";
+        snow.style.backgroundSize = span + "px " + span + "px";
+        snow.style.imageRendering = "pixelated";
+        view.appendChild(snow);
+        const rnd = trickRng("snow jumps");
+        const jumps = [];
+        for (let i = 0; i < TRICK_SNOW_JUMPS; i++) {{
+          jumps.push({{ transform: "translate(" + Math.floor(rnd() * span) + "px," + Math.floor(rnd() * span) + "px)",
+            offset: i / TRICK_SNOW_JUMPS, easing: "steps(1, end)" }});
+        }}
+        jumps.push(Object.assign({{}}, jumps[0], {{ offset: 1 }}));
+        snow.animate(jumps, {{ duration: TRICK_SNOW_JUMPS / TRICK_SNOW_HZ * 1000, iterations: Infinity }});
+        trickSignalBand(view, "linear-gradient(rgba(255,255,255,0),rgba(255,255,255,0.09),rgba(255,255,255,0))", 5, 1);
+        trickSignalBand(view, "linear-gradient(rgba(0,0,0,0),rgba(0,0,0,0.22),rgba(0,0,0,0))", 9, 4);
+      }}
+      trickSignalEl.appendChild(view);
+    }}
+
+    function trickSignalBlink(on, skip) {{
+      // Runs the blinks (the signal going when `on`, coming back when
+      // not); `skip` starts with the sheet already where the blinks end.
+      // Once it is back, the look is taken down: nothing runs.
+      if (trickSignalAnim) {{
+        trickSignalAnim.onfinish = null;
+        trickSignalAnim.cancel();
+        trickSignalAnim = null;
+      }}
+      const done = () => {{
+        trickSignalEl.style.visibility = "hidden";
+        trickSignalEl.innerHTML = "";
+        trickSignalLook = "";
+      }};
+      trickSignalEl.style.visibility = "visible";
+      trickSignalEl.style.opacity = on ? "1" : "0";
+      if (!on && skip) done();
+      if (skip) return;
+      const anim = trickSignalEl.animate(TRICK_SIGNAL_BLINKS,
+        {{ duration: TRICK_SIGNAL_BLINK_MS, direction: on ? "normal" : "reverse" }});
+      trickSignalAnim = anim;
+      anim.onfinish = () => {{
+        if (trickSignalAnim !== anim) return;
+        trickSignalAnim = null;
+        // The sheet rests at its own opacity, no animation kept.
+        anim.cancel();
+        if (!on) done();
+      }};
+    }}
+
+    function trickSignalArm() {{
+      if (trickSignalTimer !== null) window.clearTimeout(trickSignalTimer);
+      trickSignalTimer = window.setTimeout(() => {{
+        trickSignalTimer = null;
+        trickSignalEndMs = null;
+        trickSignalBlink(false, false);
+      }}, Math.max(0, trickSignalEndMs - Date.now()));
+    }}
+
+    function trickSignalStart(rec, elapsedS) {{
+      // On the screen itself: whatever it shows, even a video or nothing.
+      if (elapsedS >= rec.hold || !trickSignalEl) return;
+      const endMs = Date.now() + (rec.hold - elapsedS) * 1000;
+      if (trickSignalEndMs !== null) {{
+        // One is on: this one's look takes its place, and the later of
+        // the two ends stands.
+        if (rec.look !== trickSignalLook) trickSignalShow(rec.look);
+        if (endMs > trickSignalEndMs) {{
+          trickSignalEndMs = endMs;
+          trickSignalArm();
+        }}
+        return;
+      }}
+      trickSignalEndMs = endMs;
+      trickSignalShow(rec.look);
+      trickSignalBlink(true, elapsedS > TRICK_SIGNAL_BLINK_MS / 1000);
+      trickSignalArm();
     }}
 
     function trickLeave(stage) {{
