@@ -464,6 +464,61 @@ def render_browser_html(
       will-change: transform;
       transform: translate3d(0, 0, 0);
     }}
+    /* A scripted creature's tricks: marks. Paint lives in a stage (so it
+       moves with the picture and goes with it); cracks on the glass layer,
+       above everything else the page draws (z 60: over the sprites, the
+       banner and the OSD), never transformed. Each mark is a zero-size
+       anchor at its point, turned to the viewer's upright. */
+    .trick-paint {{
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      pointer-events: none;
+    }}
+    .trick-glass {{
+      position: fixed;
+      left: 0;
+      top: 0;
+      width: 0;
+      height: 0;
+      pointer-events: none;
+      z-index: 60;
+    }}
+    .trick-mark, .trick-land {{
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 0;
+      height: 0;
+    }}
+    .trick-splat, .trick-crack {{
+      position: absolute;
+      left: 0;
+      top: 0;
+      overflow: visible;
+    }}
+    .trick-drip {{
+      position: absolute;
+      overflow: hidden;
+    }}
+    .trick-drip > div {{
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 100%;
+    }}
+    .trick-drip i {{
+      position: absolute;
+      top: 0;
+      display: block;
+    }}
+    .trick-flash {{
+      position: absolute;
+      border-radius: 50%;
+      opacity: 0;
+      background: radial-gradient(circle, rgba(255, 255, 255, 0.95) 0%, rgba(255, 255, 255, 0.55) 16%,
+        rgba(240, 246, 255, 0.18) 38%, rgba(255, 255, 255, 0) 62%);
+    }}
   </style>
 </head>
 <body>
@@ -515,6 +570,9 @@ def render_browser_html(
       <div id="osdBarFill" class="osd-bar-fill"></div>
     </div>
   </div>
+  <!-- A scripted creature's cracks on the screen's glass: above
+       everything else, never moved with the picture. -->
+  <div id="trickGlass" class="trick-glass" aria-hidden="true"></div>
   <div class="hud">
     <strong id="playlistName">Starting…</strong>
     <span id="fileName"></span>
@@ -4139,33 +4197,66 @@ def render_browser_html(
     /* ================================================================
        A scripted creature's tricks on the picture - entity.tricks.
        ----------------------------------------------------------------
-       Up to 8 per scripted entity (the client checked each), each
-       {{t, kind, deg, hold}} with t on the SAME shifted clock as its beats
-       (wall clock + latency_ms/1000). The only kind is "tilt": the still
-       picture on screen, with its backdrop, as one thing, is knocked to
-       `deg` (clockwise when more than 0) about the middle of its top edge
-       as the viewer sees it, like a framed picture on one nail: at t it
-       swings there in about half a second, a little past and back; it
-       stays until t + hold; then it swings back to straight in 1.5 s,
-       past straight and back, smaller each time.
+       Up to 16 per scripted entity (the client checked each), each
+       {{t, kind, hold, ...}} with t on the SAME shifted clock as its beats
+       (wall clock + latency_ms/1000). Two families:
 
-       What turns is the active stage's root (.stage): it holds exactly
-       the backdrop and the picture (or the moving picture's video), it
-       carries no transform of its own (only the opacity of the
-       cross-fade), and it is an ancestor of neither the sprite layer, the
-       banner nor the OSD, so those stay upright and in place. The
+       Picture tricks move the picture on screen (the active stage's
+       root: the backdrop and the picture as one thing), one at a time:
+       - "tilt": knocked to `deg` (clockwise when more than 0) about the
+         middle of its top edge as the viewer sees it, like a framed
+         picture on one nail: at t it swings there in about half a
+         second, a little past and back; it stays until t + hold; then it
+         swings back to straight in 1.5 s, past straight and back.
+       - "shake": a hard knock, jolting sideways (at most `amount` percent
+         of the screen's width) and a little up and down, dying away to
+         rest exactly straight at t + hold.
+       - "drop": it comes off its nail and falls straight down out of the
+         screen (0.6 s, speeding up), stays gone until t + hold, then is
+         drawn back up into place (1 s, a small settle).
+       - "suck": it is pulled into the point (x, y): it narrows toward it,
+         stretches and shrinks into it with a twist (0.8 s, slow then
+         fast), stays gone until t + hold, then bursts back out (0.5 s, a
+         little too big, then to rest).
+       Marks are put on something, several at once:
+       - "paint": a splat of thick paint on the PICTURE at (x, y), `size`
+         screen-widths across, drops flung round it, drips running down.
+         It lives in the stage (so it moves with a picture trick and sits
+         under the creatures) and goes with the stage's content. Up to 8.
+       - "crack": the screen's GLASS cracks at (x, y), about `size`
+         screen-widths out. It lives on its own layer above everything
+         the page draws (the creatures, the banners, the OSD), does not
+         move with the picture, shows over a video too and stays when the
+         content changes. Up to 6.
+       A mark lasts until t + hold, then fades in a second; past its cap
+       the oldest goes. x and y are shares of the screen as the viewer
+       sees it, and "down" is the viewer's down, whatever the mount's
+       rotation. A mark's shape comes from its own numbers (a seeded
+       generator on entity id, t, x, y): the same trick always looks the
+       same.
+
+       What a picture trick moves is the active stage's root (.stage): it
+       holds exactly the backdrop and the picture (or the moving
+       picture's video), it carries no transform of its own (only the
+       opacity of the cross-fade), and it is an ancestor of neither the
+       sprite layer, the banner nor the OSD, so those stay put. The
        picture's own translate / rotate() for the mount and the
-       backdrop's scale stay on their own elements, inside the turned
-       box, untouched. The pivot is worked out from the picture's fitted
-       size and the mount rotation (no layout read): the top middle of
-       the picture in the viewer's upright. The corners the turn uncovers
-       show the page's own background.
+       backdrop's scale stay on their own elements, inside the moved box,
+       untouched. A tilt from rest turns about its pivot (the picture's
+       top middle as the viewer sees it, worked out from its fitted size
+       and the mount rotation, no layout read); every other picture trick
+       (and a tilt that takes over from one) is a matrix about the page's
+       top-left, so a new trick can ease out of whatever pose the one
+       before left the picture in.
 
-       Cheapness: the motion is one Web Animation of `transform` on that
-       element (the compositor runs it; no script per frame), its
-       keyframes sampled once when it starts. A trick waiting for its t
-       holds one timeout for the earliest; none waits, no timer. A cast
-       without tricks costs one pass over its entities when it is read.
+       Cheapness: each picture trick is one Web Animation of `transform`
+       on that element (the compositor runs it; no script per frame), its
+       keyframes sampled once when it starts. A mark is drawn once (inline
+       SVG made here, a few paths); only its landing, its drips and its
+       fade are Web Animations, and nothing runs while it just sits there.
+       A trick waiting for its t holds one timeout for the earliest; none
+       waits, no timer. A cast without tricks costs one pass over its
+       entities when it is read.
 
        Rules (the same on every kind of screen):
        - Once: a trick is (entity id, t, kind); one waiting, started or
@@ -4175,16 +4266,16 @@ def render_browser_html(
        - Dropped: one not started when a cast arrives without it (or
          without its entity, or no cast at all: sprite_stop), or whose
          entity's `until` passed first.
-       - Only a still picture: a video, a page or nothing on screen at t
-         skips it, never started late.
+       - Only a still picture (all but the crack): a video, a page or
+         nothing on screen at t skips it, never started late.
        - Outlives him: one that has started runs on whatever the cast
-         does next.
-       - Content change: when another stage takes the screen the trick is
-         over; the outgoing picture stays as it was while it fades out and
-         is straightened when its stage is reset. The new content is
-         straight.
-       - One at a time: a new tilt replaces the one on, swinging from
-         where the picture is.
+         does next (a sprite_stop leaves marks on screen too).
+       - Content change: when another stage takes the screen a picture
+         trick is over; the outgoing picture stays as it was while it
+         fades out (with its paint) and is straightened and cleaned when
+         its stage is reset. The new content is straight and clean.
+       - One at a time: a new picture trick replaces the one on, starting
+         from where the picture is.
        ================================================================ */
     const TRICK_LATE_S = 0.5;
     const TRICK_KNOCK_S = 0.8;
@@ -4198,13 +4289,30 @@ def render_browser_html(
     // straight on the first swing), landing exactly straight at 1.5 s.
     const TRICK_SWING_DAMP = 3.0;
     const TRICK_SWING_FREQ = 10.5;
+    const TRICK_MAX = 16;
+    const TRICK_KINDS = ["tilt", "shake", "drop", "suck", "paint", "crack"];
+    // A picture trick that takes over eases out of the pose the one before
+    // left the picture in over this long.
+    const TRICK_BLEND_S = 0.25;
+    // The shake's rattle (Hz) and how finely it is sampled.
+    const TRICK_SHAKE_HZ = 9;
+    const TRICK_SHAKE_STEP_S = 1 / 90;
+    const TRICK_MOVE_STEP_S = 1 / 60;
+    const TRICK_PAINT_MAX = 8;
+    const TRICK_CRACK_MAX = 6;
+    const TRICK_FADE_MS = 1000;
     // Every trick seen by key -> its t, so a re-sent show starts nothing
     // twice; forgotten once long past.
     const trickSeen = new Map();
-    // Tricks waiting for their t, in time order: {{key, t, deg, hold, until,
-    // latencyS}}.
+    // Tricks waiting for their t, in time order: {{key, kind, t, hold, eid,
+    // until, latencyS, ...the kind's fields}}.
     let trickWaiting = [];
     let trickTimer = null;
+    // The marks on screen, oldest first: {{el, stage, timer}}.
+    const trickPaints = [];
+    const trickCracks = [];
+    const trickGlassEl = document.getElementById("trickGlass");
+    let trickMarkSeq = 0;
 
     function trickKnock(e) {{
       // 0 at the knock, 1 at rest at `deg` (past 1 on the way).
@@ -4230,6 +4338,35 @@ def render_browser_html(
       return Date.now() / 1000 + latencyS;
     }}
 
+    function trickFields(tr) {{
+      // {{kind, hold, ...the kind's fields}} or null. The client checked
+      // every trick; this only keeps junk from throwing.
+      const kind = tr && tr.kind;
+      if (TRICK_KINDS.indexOf(kind) < 0) return null;
+      const hold = spriteNum(tr.hold);
+      const inside = (n, lo, hi) => n >= lo && n <= hi;
+      const out = {{ kind, hold }};
+      if (kind === "tilt") {{
+        out.deg = spriteNum(tr.deg);
+        return Math.abs(out.deg) > 0 && Math.abs(out.deg) <= 15 && inside(hold, 1, 120) ? out : null;
+      }}
+      if (kind === "shake") {{
+        out.amount = spriteNum(tr.amount);
+        return inside(out.amount, 0.2, 4) && inside(hold, 0.2, 10) ? out : null;
+      }}
+      if (kind === "drop") return inside(hold, 1, 120) ? out : null;
+      out.x = spriteNum(tr.x);
+      out.y = spriteNum(tr.y);
+      if (!inside(out.x, 0, 1) || !inside(out.y, 0, 1)) return null;
+      if (kind === "suck") return inside(hold, 1, 120) ? out : null;
+      out.size = tr.size === undefined ? (kind === "paint" ? 0.35 : 0.6) : spriteNum(tr.size);
+      if (kind === "paint") {{
+        out.color = typeof tr.color === "string" && /^#[0-9a-fA-F]{{6}}$/.test(tr.color) ? tr.color : "";
+        return out.color && inside(out.size, 0.1, 1) && inside(hold, 1, 600) ? out : null;
+      }}
+      return inside(out.size, 0.2, 1.5) && inside(hold, 1, 600) ? out : null;
+    }}
+
     function spriteTricksRead(cast) {{
       // Run once per cast read from its file (or cleared), never per frame.
       const nowS = Date.now() / 1000;
@@ -4243,15 +4380,12 @@ def render_browser_html(
         const ent = list[i];
         if (!ent || typeof ent.id !== "string" || !ent.id || !Array.isArray(ent.tricks)) continue;
         if (!ent.motion || ent.motion.mode !== "script" || spriteEnded(ent, nowS)) continue;
-        for (let j = 0; j < ent.tricks.length && j < 8; j++) {{
+        for (let j = 0; j < ent.tricks.length && j < TRICK_MAX; j++) {{
           const tr = ent.tricks[j];
-          // The client checked every trick; this only keeps junk from throwing.
-          if (!tr || tr.kind !== "tilt") continue;
-          const t = spriteNum(tr.t);
-          const deg = spriteNum(tr.deg);
-          const hold = spriteNum(tr.hold);
-          if (!isFinite(t) || !(Math.abs(deg) > 0 && Math.abs(deg) <= 15) || !(hold >= 1 && hold <= 120)) continue;
-          const key = ent.id + "|" + t + "|" + tr.kind;
+          const fields = trickFields(tr);
+          const t = fields ? spriteNum(tr.t) : NaN;
+          if (!fields || !isFinite(t)) continue;
+          const key = ent.id + "|" + t + "|" + fields.kind;
           if (trickSeen.has(key) && !waitingKeys.has(key)) continue;
           if (!waitingKeys.has(key) && t < shiftedS - TRICK_LATE_S) {{
             trickSeen.set(key, t);
@@ -4259,7 +4393,7 @@ def render_browser_html(
           }}
           if (next.some((w) => w.key === key)) continue;
           trickSeen.set(key, t);
-          next.push({{ key, t, deg, hold, until: ent.until, latencyS }});
+          next.push(Object.assign(fields, {{ key, t, eid: ent.id, until: ent.until, latencyS }}));
         }}
       }}
       // A waiting trick the new cast does not carry is dropped, and may
@@ -4296,9 +4430,16 @@ def render_browser_html(
         if (rec.t > shiftedS + 0.004) break;
         trickWaiting.shift();
         const gone = typeof rec.until === "number" && Date.now() / 1000 >= rec.until;
-        if (!gone) trickTiltStart(rec, Math.max(0, shiftedS - rec.t));
+        if (!gone) trickStart(rec, Math.max(0, shiftedS - rec.t));
       }}
       trickArm();
+    }}
+
+    function trickStart(rec, elapsedS) {{
+      if (rec.kind === "tilt") trickTiltStart(rec, elapsedS);
+      else if (rec.kind === "paint") trickPaintStart(rec, elapsedS);
+      else if (rec.kind === "crack") trickCrackStart(rec, elapsedS);
+      else trickMoveStart(rec, elapsedS);
     }}
 
     function trickStillStage() {{
@@ -4312,7 +4453,7 @@ def render_browser_html(
       return null;
     }}
 
-    function trickPivot(stage) {{
+    function trickPivotXY(stage) {{
       // The top middle of the picture as the viewer sees it, in the
       // stage's (viewport) pixels: the picture is centered, sized by
       // fitMedia, and turned by the mount's rotate(), so its "up" is that
@@ -4325,9 +4466,12 @@ def render_browser_html(
       let h = parseFloat(el.style.height);
       if (!(h > 0)) h = swap ? vw : vh;
       const r = rot * Math.PI / 180;
-      const x = vw / 2 + (h / 2) * Math.sin(r);
-      const y = vh / 2 - (h / 2) * Math.cos(r);
-      return x.toFixed(1) + "px " + y.toFixed(1) + "px";
+      return [vw / 2 + (h / 2) * Math.sin(r), vh / 2 - (h / 2) * Math.cos(r)];
+    }}
+
+    function trickPivot(stage) {{
+      const p = trickPivotXY(stage);
+      return p[0].toFixed(1) + "px " + p[1].toFixed(1) + "px";
     }}
 
     function trickTiltStart(rec, elapsedS) {{
@@ -4335,14 +4479,24 @@ def render_browser_html(
       if (!stage || elapsedS >= rec.hold) return;
       // One at a time: from where the picture is now.
       let a0 = 0;
+      let pivot;
       const on = stage.trick;
       if (on && on.anim && on.anim.playState !== "finished") {{
+        // Another kind (or a tilt that took over from one) holds the
+        // picture in a pose of its own: this tilt eases out of it.
+        if (on.pose) {{
+          trickMoveStart(rec, elapsedS);
+          return;
+        }}
         a0 = trickAngle(on, trickNowS(on.latencyS) - on.t);
+        pivot = on.pivot;
         on.anim.cancel();
       }} else {{
+        pivot = trickPivotXY(stage);
         stage.root.style.transformOrigin = trickPivot(stage);
       }}
-      const tilt = {{ t: rec.t, deg: rec.deg, hold: rec.hold, latencyS: rec.latencyS, a0, anim: null }};
+      const tilt = {{ kind: "tilt", t: rec.t, deg: rec.deg, hold: rec.hold, latencyS: rec.latencyS, a0, pivot,
+        anim: null }};
       const total = rec.hold + TRICK_SWING_S;
       const frames = [];
       const push = (e) => frames.push({{
@@ -4366,6 +4520,616 @@ def render_browser_html(
       }};
     }}
 
+    /* ---- Picture tricks as matrices (3x3, row-major, about the page's
+       top-left; a projective one only for the suck's narrowing). ---- */
+    function tmMul(a, b) {{
+      const m = new Array(9);
+      for (let i = 0; i < 3; i++) {{
+        for (let j = 0; j < 3; j++) {{
+          m[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j];
+        }}
+      }}
+      return m;
+    }}
+
+    function tmChain(...ms) {{
+      return ms.reduce(tmMul);
+    }}
+
+    function tmT(x, y) {{
+      return [1, 0, x, 0, 1, y, 0, 0, 1];
+    }}
+
+    function tmR(deg) {{
+      const a = deg * Math.PI / 180;
+      const c = Math.cos(a);
+      const s = Math.sin(a);
+      return [c, -s, 0, s, c, 0, 0, 0, 1];
+    }}
+
+    function tmAbout(x, y, m) {{
+      return tmChain(tmT(x, y), m, tmT(-x, -y));
+    }}
+
+    function tmNorm(m) {{
+      const k = m[8];
+      return m.map((n) => n / k);
+    }}
+
+    function tmLerp(a, b, k) {{
+      const p = tmNorm(a);
+      const q = tmNorm(b);
+      return p.map((n, i) => n + (q[i] - n) * k);
+    }}
+
+    function tmCss(m) {{
+      const n = tmNorm(m);
+      const f = (x) => (Math.abs(x) < 1e-12 ? 0 : +x.toPrecision(9));
+      if (Math.abs(n[6]) < 1e-12 && Math.abs(n[7]) < 1e-12) {{
+        return "matrix(" + [n[0], n[3], n[1], n[4], n[2], n[5]].map(f).join(",") + ")";
+      }}
+      return "matrix3d(" + [n[0], n[3], 0, n[6], n[1], n[4], 0, n[7], 0, 0, 1, 0, n[2], n[5], 0, 1]
+        .map(f).join(",") + ")";
+    }}
+
+    function trickEaseOut(u) {{
+      return 1 - Math.pow(1 - u, 3);
+    }}
+
+    function trickSmooth(u) {{
+      return u <= 0 ? 0 : (u >= 1 ? 1 : u * u * (3 - 2 * u));
+    }}
+
+    function trickView() {{
+      // The screen as the viewer sees it: page size, their width and
+      // height, and their right (c, s) / down (-s, c) in page pixels.
+      const vw = window.innerWidth || 1;
+      const vh = window.innerHeight || 1;
+      const rot = (({rotation_degrees} % 360) + 360) % 360;
+      const r = rot * Math.PI / 180;
+      const swap = (rot === 90 || rot === 270);
+      return {{ vw, vh, rot, c: Math.round(Math.cos(r) * 1e9) / 1e9, s: Math.round(Math.sin(r) * 1e9) / 1e9,
+        w: swap ? vh : vw, h: swap ? vw : vh }};
+    }}
+
+    function trickPoint(v, x, y) {{
+      // A share of the screen as the viewer sees it -> page pixels.
+      const dx = (x - 0.5) * v.w;
+      const dy = (y - 0.5) * v.h;
+      return [v.vw / 2 + dx * v.c - dy * v.s, v.vh / 2 + dx * v.s + dy * v.c];
+    }}
+
+    function trickRng(text) {{
+      // A small seeded generator (FNV-1a of the text, then mulberry32):
+      // the same numbers always give the same shape.
+      let h = 2166136261 >>> 0;
+      for (let i = 0; i < text.length; i++) {{
+        h ^= text.charCodeAt(i);
+        h = Math.imul(h, 16777619) >>> 0;
+      }}
+      return () => {{
+        h = (h + 0x6D2B79F5) >>> 0;
+        let z = h;
+        z = Math.imul(z ^ (z >>> 15), z | 1);
+        z ^= z + Math.imul(z ^ (z >>> 7), z | 61);
+        return ((z ^ (z >>> 14)) >>> 0) / 4294967296;
+      }};
+    }}
+
+    function trickMotion(rec, stage, v) {{
+      // A picture trick: its pose of the picture e seconds after t, its
+      // length, and where its keyframes are sampled ([from, to, step]
+      // spans; a still span is sampled at its two ends only).
+      const rnd = trickRng(rec.key);
+      const cx = v.vw / 2;
+      const cy = v.vh / 2;
+      const side = rnd() < 0.5 ? -1 : 1;
+      if (rec.kind === "tilt") {{
+        const p = trickPivotXY(stage);
+        const swing = {{ deg: rec.deg, hold: rec.hold, a0: 0 }};
+        return {{
+          total: rec.hold + TRICK_SWING_S,
+          spans: [[0, Math.min(TRICK_KNOCK_S, rec.hold), TRICK_STEP_S],
+            [rec.hold, rec.hold + TRICK_SWING_S, TRICK_STEP_S]],
+          pose: (e) => tmAbout(p[0], p[1], tmR(trickAngle(swing, e))),
+        }};
+      }}
+      if (rec.kind === "shake") {{
+        // A hard knock: the first jolt peaks in under 30 ms, then a rattle
+        // that dies away to exactly straight at t + hold.
+        const amp = rec.amount / 100 * v.w;
+        const roll = side * Math.min(1.2, 0.4 * rec.amount);
+        return {{
+          total: rec.hold,
+          spans: [[0, rec.hold, TRICK_SHAKE_STEP_S]],
+          pose: (e) => {{
+            const u = Math.min(1, e / rec.hold);
+            const env = Math.pow(1 - u, 2) * Math.exp(-1.8 * u);
+            const w = 2 * Math.PI * TRICK_SHAKE_HZ * e;
+            const dx = side * amp * env * Math.sin(w);
+            const dy = -0.3 * amp * env * Math.sin(1.41 * w);
+            return tmChain(tmT(dx * v.c - dy * v.s, dx * v.s + dy * v.c),
+              tmAbout(cx, cy, tmR(roll * env * Math.sin(0.77 * w))));
+          }},
+        }};
+      }}
+      if (rec.kind === "drop") {{
+        // Off the nail: a little hop up, then it falls (speeding up, a
+        // slight lean) clean out of the bottom; later it is drawn back up
+        // and settles with one small bounce past its place.
+        const far = v.h * 1.35;
+        const lean = side * (2 + 2 * rnd());
+        const top = trickPoint(v, 0.5, 0);
+        const at = (d, deg) => tmChain(tmT(-v.s * d, v.c * d), tmAbout(top[0], top[1], tmR(deg)));
+        return {{
+          total: rec.hold + 1,
+          spans: [[0, 0.7, TRICK_MOVE_STEP_S], [0.7, rec.hold, rec.hold], [rec.hold, rec.hold + 1, TRICK_MOVE_STEP_S]],
+          pose: (e) => {{
+            if (e < 0.06) return at(-0.006 * v.h * Math.sin(Math.PI * e / 0.06), 0);
+            if (e < 0.66) {{
+              const q = (e - 0.06) / 0.6;
+              return at(far * q * q, lean * q * q);
+            }}
+            if (e < rec.hold) return at(far, lean);
+            const u = Math.min(1, e - rec.hold);
+            const k = Math.exp(-8.4 * u) * (Math.cos(6 * u) + 1.4 * Math.sin(6 * u)) * (1 - Math.pow(u, 4));
+            return at(far * k, lean * k);
+          }},
+        }};
+      }}
+      // "suck": about the point, along the axis from it to the screen's
+      // middle. The picture narrows toward the point (a projective taper:
+      // the far side stays wide), stretches along the axis and shrinks
+      // into it with a twist.
+      const p = trickPoint(v, rec.x, rec.y);
+      let ax = cx - p[0];
+      let ay = cy - p[1];
+      const len = Math.hypot(ax, ay);
+      if (len < 1) {{
+        ax = v.s;
+        ay = -v.c;
+      }} else {{
+        ax /= len;
+        ay /= len;
+      }}
+      // The farthest the picture (with the backdrop's overhang) reaches
+      // from the point along the axis: the taper stays finite inside it.
+      let reach = 1;
+      for (const [qx, qy] of [[-0.15, -0.15], [1.15, -0.15], [-0.15, 1.15], [1.15, 1.15]]) {{
+        reach = Math.max(reach, (qx * v.vw - p[0]) * ax + (qy * v.vh - p[1]) * ay);
+      }}
+      const twist = side * (14 + 10 * rnd());
+      const basis = [ax, -ay, 0, ay, ax, 0, 0, 0, 1];
+      const back = [ax, ay, 0, -ay, ax, 0, 0, 0, 1];
+      const at = (s, along, across, taper, deg) => tmChain(tmT(p[0], p[1]), tmR(deg), basis,
+        [s * along, 0, 0, 0, s * across, 0, 0, 0, 1], [1, 0, 0, 0, 1, 0, -taper / reach, 0, 1], back, tmT(-p[0], -p[1]));
+      const tiny = 1e-4;
+      return {{
+        total: rec.hold + 0.5,
+        spans: [[0, 0.8, TRICK_MOVE_STEP_S], [0.8, rec.hold, rec.hold], [rec.hold, rec.hold + 0.5, TRICK_MOVE_STEP_S]],
+        pose: (e) => {{
+          if (e < 0.8) {{
+            const pull = Math.pow(e / 0.8, 2.3);
+            const r = Math.sqrt(pull);
+            return at(Math.max(tiny, 1 - pull), 1 + 0.8 * r, 1 - 0.45 * r, 0.8 * r, twist * pull);
+          }}
+          if (e < rec.hold) return at(tiny, 1, 1, 0, twist);
+          const u = Math.min(1, (e - rec.hold) / 0.5);
+          const s = u < 0.55 ? 1.08 * trickEaseOut(u / 0.55) : 1.08 - 0.08 * trickSmooth((u - 0.55) / 0.45);
+          return at(Math.max(tiny, s), 1, 1, 0, twist * (1 - trickEaseOut(u)));
+        }},
+      }};
+    }}
+
+    function trickPoseOf(on, e) {{
+      // Where a running picture trick holds the picture e s after its t.
+      if (on.pose) return on.pose(Math.max(0, Math.min(on.total, e)));
+      return tmAbout(on.pivot[0], on.pivot[1], tmR(trickAngle(on, e)));
+    }}
+
+    function trickMoveStart(rec, elapsedS) {{
+      // shake, drop, suck, and a tilt that takes over from one of them.
+      const stage = trickStillStage();
+      if (!stage || elapsedS >= rec.hold) return;
+      const v = trickView();
+      let from = null;
+      const on = stage.trick;
+      if (on && on.anim && on.anim.playState !== "finished") {{
+        from = trickPoseOf(on, trickNowS(on.latencyS) - on.t);
+        on.anim.cancel();
+      }}
+      const mv = trickMotion(rec, stage, v);
+      // The new motion at full strength at once, over what is left of the
+      // old pose (eased out to nothing in TRICK_BLEND_S).
+      const rest = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+      const pose = (e) => {{
+        const m = mv.pose(e);
+        return from && e < TRICK_BLEND_S ? tmMul(m, tmLerp(from, rest, trickSmooth(e / TRICK_BLEND_S))) : m;
+      }};
+      const spans = mv.spans.slice();
+      if (from) spans.push([0, TRICK_BLEND_S, TRICK_STEP_S]);
+      const times = [];
+      for (const [a, b, step] of spans) {{
+        for (let e = a; e < b; e += step) times.push(e);
+        times.push(b);
+      }}
+      times.sort((a, b) => a - b);
+      const frames = [{{ offset: 0, transform: tmCss(pose(0)) }}];
+      let last = 0;
+      for (const e of times) {{
+        if (e <= last + 1e-6 || e >= mv.total - 1e-6) continue;
+        frames.push({{ offset: e / mv.total, transform: tmCss(pose(e)) }});
+        last = e;
+      }}
+      frames.push({{ offset: 1, transform: tmCss(pose(mv.total)) }});
+      stage.root.style.transformOrigin = "0px 0px";
+      const anim = stage.root.animate(frames, {{ duration: mv.total * 1000, fill: "none" }});
+      anim.currentTime = elapsedS * 1000;
+      const move = {{ kind: rec.kind, t: rec.t, latencyS: rec.latencyS, total: mv.total, pose, anim }};
+      stage.trick = move;
+      anim.onfinish = () => {{
+        if (stage.trick !== move) return;
+        stage.trick = null;
+        stage.root.style.transformOrigin = "";
+      }};
+    }}
+
+    /* ---- Marks: paint on the picture, cracks on the glass. ---- */
+    function trickShade(color, k) {{
+      // #rrggbb mixed toward white (k > 0) or black (k < 0) by |k|.
+      const n = parseInt(color.slice(1), 16);
+      const ch = [(n >> 16) & 255, (n >> 8) & 255, n & 255]
+        .map((c) => Math.round(k >= 0 ? c + (255 - c) * k : c * (1 + k)));
+      return "rgb(" + ch.join(",") + ")";
+    }}
+
+    function trickPx(n) {{
+      return n.toFixed(1);
+    }}
+
+    function trickBlobPath(pts) {{
+      // A closed smooth outline through the points (Catmull-Rom as cubics).
+      const n = pts.length;
+      const P = (i) => pts[(i + n) % n];
+      let d = "M" + trickPx(pts[0][0]) + " " + trickPx(pts[0][1]);
+      for (let i = 0; i < n; i++) {{
+        const p0 = P(i - 1);
+        const p1 = P(i);
+        const p2 = P(i + 1);
+        const p3 = P(i + 2);
+        d += "C" + trickPx(p1[0] + (p2[0] - p0[0]) / 6) + " " + trickPx(p1[1] + (p2[1] - p0[1]) / 6) + " " +
+          trickPx(p2[0] - (p3[0] - p1[0]) / 6) + " " + trickPx(p2[1] - (p3[1] - p1[1]) / 6) + " " +
+          trickPx(p2[0]) + " " + trickPx(p2[1]);
+      }}
+      return d + "Z";
+    }}
+
+    function trickMarkRemove(list, mark) {{
+      const i = list.indexOf(mark);
+      if (i >= 0) list.splice(i, 1);
+      if (mark.timer !== null) window.clearTimeout(mark.timer);
+      mark.timer = null;
+      if (mark.el.parentNode) mark.el.parentNode.removeChild(mark.el);
+    }}
+
+    function trickMarkPlace(list, cap, el, stage, rec, elapsedS) {{
+      // On screen until t + hold, then a one-second fade; the oldest goes
+      // past the cap.
+      while (list.length >= cap) trickMarkRemove(list, list[0]);
+      const mark = {{ el, stage, timer: null }};
+      list.push(mark);
+      mark.timer = window.setTimeout(() => {{
+        mark.timer = null;
+        const fade = el.animate([{{ opacity: 1 }}, {{ opacity: 0 }}], {{ duration: TRICK_FADE_MS, fill: "forwards" }});
+        fade.onfinish = () => trickMarkRemove(list, mark);
+      }}, Math.max(0, (rec.hold - elapsedS) * 1000));
+      return mark;
+    }}
+
+    function trickSplatHtml(rec, v) {{
+      // The splat in the viewer's upright about its middle: a lobed blob
+      // with fingers ending in beads, drops flung round it, a soft gloss,
+      // and drips (each its own element, run by a Web Animation).
+      const rnd = trickRng(rec.eid + "|" + rec.t + "|" + rec.x + "|" + rec.y);
+      // R: the rim's mean radius is 0.8 R, so the blobby middle is `size` screen-widths across.
+      const R = rec.size * v.w / 1.6;
+      const col = rec.color;
+      const light = trickShade(col, 0.4);
+      const dark = trickShade(col, -0.45);
+      const id = "trickPaint" + (++trickMarkSeq);
+      const pts = [];
+      const beads = [];
+      const drops = [];
+      const polar = (a, r) => pts.push([Math.cos(a) * r, Math.sin(a) * r]);
+      // Drips hang from the lower rim (the viewer's down): the rim swells
+      // where each leaves, then a run with a round bead at its end.
+      const hangs = [];
+      const count = 2 + Math.floor(rnd() * 3);
+      for (let i = 0; i < count; i++) {{
+        const a = Math.PI * (0.25 + 0.5 * (i + 0.15 + 0.7 * rnd()) / count);
+        const wid = R * (0.08 + 0.06 * rnd());
+        hangs.push([a, wid, R * (0.35 + 1.0 * rnd())]);
+      }}
+      const swell = (a) => {{
+        let out = 0;
+        for (const [ha, wid] of hangs) {{
+          const d = Math.atan2(Math.sin(a - ha), Math.cos(a - ha)) * R / (wid * 1.6);
+          out += wid * 1.3 * Math.exp(-d * d);
+        }}
+        return out;
+      }};
+      // A lumpy rim (a few slow waves and some noise) with fingers thrown
+      // out at a few places, never two side by side.
+      const lobes = 26 + Math.floor(rnd() * 8);
+      const turn = rnd() * Math.PI * 2;
+      const ph = [rnd() * 6.3, rnd() * 6.3, rnd() * 6.3];
+      const fingers = new Set();
+      const want = 4 + Math.floor(rnd() * 4);
+      for (let tries = 0; fingers.size < want && tries < 60; tries++) {{
+        const i = Math.floor(rnd() * lobes);
+        if (!fingers.has(i - 1) && !fingers.has(i + 1) && !fingers.has(i)) fingers.add(i);
+      }}
+      for (let i = 0; i < lobes; i++) {{
+        const a = turn + (i + (rnd() - 0.5) * 0.4) * 2 * Math.PI / lobes;
+        if (fingers.has(i)) {{
+          // A finger of paint: wide where it leaves the blob, a thin neck,
+          // a round bead at its end, now and then a drop beyond it.
+          const tip = R * (1.12 + 0.6 * rnd());
+          const hw = R * (0.035 + 0.035 * rnd());
+          polar(a - 0.7 * hw / R, R * 0.97);
+          polar(a - 1.15 * hw / tip, tip - hw * 0.5);
+          polar(a, tip + hw * 0.95);
+          polar(a + 1.15 * hw / tip, tip - hw * 0.5);
+          polar(a + 0.7 * hw / R, R * 0.97);
+          beads.push([Math.cos(a) * tip, Math.sin(a) * tip, hw]);
+          if (rnd() < 0.55) {{
+            const r = tip + hw * 3 + R * 0.15 * rnd();
+            drops.push([Math.cos(a) * r, Math.sin(a) * r, hw * (0.6 + 0.35 * rnd()), a]);
+          }}
+        }} else {{
+          polar(a, R * (0.8 + 0.08 * Math.sin(3 * a + ph[0]) + 0.06 * Math.sin(5 * a + ph[1]) +
+            0.04 * Math.sin(9 * a + ph[2]) + 0.12 * (rnd() - 0.5)) + swell(a));
+        }}
+      }}
+      const flung = 8 + Math.floor(rnd() * 6);
+      for (let i = 0; i < flung; i++) {{
+        const a = rnd() * Math.PI * 2;
+        const far = 1.25 + 1.0 * rnd();
+        drops.push([Math.cos(a) * R * far, Math.sin(a) * R * far, R * Math.max(0.015, 0.085 - 0.06 * (far - 1.25)), a]);
+      }}
+      const body = trickBlobPath(pts);
+      let dropsSvg = "";
+      let glints = "";
+      for (const [x, y, r, a] of drops) {{
+        dropsSvg += "<ellipse cx='" + trickPx(x) + "' cy='" + trickPx(y) + "' rx='" + trickPx(r * 1.35) + "' ry='" +
+          trickPx(r) + "' transform='rotate(" + (a * 180 / Math.PI).toFixed(1) + " " + trickPx(x) + " " + trickPx(y) +
+          ")'/>";
+        if (r > R * 0.035) {{
+          glints += "<circle cx='" + trickPx(x - r * 0.35) + "' cy='" + trickPx(y - r * 0.4) + "' r='" +
+            trickPx(r * 0.28) + "'/>";
+        }}
+      }}
+      for (const [x, y, hw] of beads) {{
+        glints += "<circle cx='" + trickPx(x - hw * 0.35) + "' cy='" + trickPx(y - hw * 0.4) + "' r='" +
+          trickPx(hw * 0.3) + "'/>";
+      }}
+      const B = R * 3.6;
+      const svg = "<svg class='trick-splat' width='" + trickPx(2 * B) + "' height='" + trickPx(2 * B) +
+        "' viewBox='" + trickPx(-B) + " " + trickPx(-B) + " " + trickPx(2 * B) + " " + trickPx(2 * B) +
+        "' style='left:" + trickPx(-B) + "px;top:" + trickPx(-B) + "px'><defs>" +
+        "<radialGradient id='" + id + "b' cx='0.4' cy='0.36' r='0.72'><stop offset='0' stop-color='" + light +
+        "'/><stop offset='0.5' stop-color='" + col + "'/><stop offset='1' stop-color='" + dark + "'/></radialGradient>" +
+        "<radialGradient id='" + id + "g' cx='0.5' cy='0.5' r='0.5'><stop offset='0' stop-color='#fff' " +
+        "stop-opacity='0.75'/><stop offset='1' stop-color='#fff' stop-opacity='0'/></radialGradient></defs>" +
+        "<g fill='rgba(0,0,0,0.32)' transform='translate(" + trickPx(R * 0.025) + " " + trickPx(R * 0.05) + ")'>" +
+        "<path d='" + body + "'/>" + dropsSvg + "</g>" +
+        "<g fill='url(#" + id + "b)' stroke='" + dark + "' stroke-opacity='0.55' stroke-width='" +
+        trickPx(Math.max(1, R * 0.02)) + "'><path d='" + body + "'/>" + dropsSvg + "</g>" +
+        "<ellipse cx='" + trickPx(-R * 0.3) + "' cy='" + trickPx(-R * 0.32) + "' rx='" + trickPx(R * 0.42) +
+        "' ry='" + trickPx(R * 0.2) + "' transform='rotate(-32 " + trickPx(-R * 0.3) + " " + trickPx(-R * 0.32) +
+        ")' fill='url(#" + id + "g)'/>" +
+        "<ellipse cx='" + trickPx(-R * 0.4) + "' cy='" + trickPx(-R * 0.43) + "' rx='" + trickPx(R * 0.1) +
+        "' ry='" + trickPx(R * 0.05) + "' transform='rotate(-32 " + trickPx(-R * 0.4) + " " + trickPx(-R * 0.43) +
+        ")' fill='#fff' fill-opacity='0.8'/>" +
+        "<g fill='#fff' fill-opacity='0.6'>" + glints + "</g></svg>";
+      // Each drip runs behind the blob from its swelling: a column that
+      // narrows a little, with a round bead at its end, uncovered as its
+      // runner slides down, slowing as it goes.
+      let drips = "";
+      const runs = [];
+      for (const [a, wid, len] of hangs) {{
+        const x0 = Math.cos(a) * R * 0.74;
+        const y0 = Math.sin(a) * R * 0.74;
+        const W = wid * 1.5;
+        const col0 = wid;
+        const bead = wid * 1.38;
+        drips += "<div class='trick-drip' style='left:" + trickPx(x0 - W / 2) + "px;top:" + trickPx(y0) +
+          "px;width:" + trickPx(W) + "px;height:" + trickPx(len + W) + "px'><div style='height:" +
+          trickPx(len + W) + "px'><i style='left:" + trickPx((W - col0) / 2) + "px;width:" + trickPx(col0) +
+          "px;height:" + trickPx(len + W / 2) + "px;clip-path:polygon(0 0,100% 0,90% 100%,10% 100%);" +
+          "background:linear-gradient(90deg," + dark + "," + col + " 26%," + trickShade(col, 0.22) + " 40%," + col +
+          " 58%," + dark + ")'></i><i style='left:" + trickPx((W - bead) / 2) + "px;top:" +
+          trickPx(len + W / 2 - bead * 0.62) + "px;width:" + trickPx(bead) + "px;height:" + trickPx(bead * 1.1) +
+          "px;border-radius:50%;background:radial-gradient(circle at 36% 30%," + light + "," + col + " 42%," +
+          dark + ")'></i></div></div>";
+        runs.push([len, 3000 + 1500 * rnd(), 200 + 500 * rnd()]);
+      }}
+      return {{ html: drips + svg, runs }};
+    }}
+
+    function trickPaintStart(rec, elapsedS) {{
+      const stage = trickStillStage();
+      if (!stage || elapsedS >= rec.hold) return;
+      const v = trickView();
+      const p = trickPoint(v, rec.x, rec.y);
+      if (!stage.paint) {{
+        stage.paint = document.createElement("div");
+        stage.paint.className = "trick-paint";
+        stage.root.appendChild(stage.paint);
+      }}
+      const splat = trickSplatHtml(rec, v);
+      const el = document.createElement("div");
+      el.className = "trick-mark";
+      el.style.left = trickPx(p[0]) + "px";
+      el.style.top = trickPx(p[1]) + "px";
+      el.style.transform = "rotate(" + v.rot + "deg)";
+      el.innerHTML = "<div class='trick-land'>" + splat.html + "</div>";
+      stage.paint.appendChild(el);
+      trickMarkPlace(trickPaints, TRICK_PAINT_MAX, el, stage, rec, elapsedS);
+      if (elapsedS > 0.3) return;
+      // It lands: thrown on, a little too big, then flat.
+      el.firstChild.animate([
+        {{ transform: "scale(0.3)", opacity: 0 }},
+        {{ transform: "scale(1.1)", opacity: 1, offset: 0.4 }},
+        {{ transform: "scale(0.97)", offset: 0.72 }},
+        {{ transform: "scale(1)" }},
+      ], {{ duration: 280, easing: "ease-out" }});
+      const runners = el.querySelectorAll(".trick-drip > div");
+      runners.forEach((runner, i) => {{
+        const [len, ms, delay] = splat.runs[i];
+        runner.animate([{{ transform: "translateY(" + trickPx(-len) + "px)" }}, {{ transform: "translateY(0px)" }}],
+          {{ duration: ms, delay, easing: "cubic-bezier(0.3, 0.55, 0.4, 1)", fill: "backwards" }});
+      }});
+    }}
+
+    function trickCrackSvg(rec, v, p) {{
+      // Broken glass in the viewer's upright about the point: a dozen
+      // long uneven cracks (thicker near the point), a branch or two, a
+      // tight web of short lines round the point, chips at its heart and
+      // a faint whitish bruise. Each line is drawn bright over a darker
+      // twin beside it, so it shows on any picture.
+      const rnd = trickRng(rec.eid + "|" + rec.t + "|" + rec.x + "|" + rec.y);
+      const L = rec.size * v.w;
+      const u = Math.max(1, v.w / 1280);
+      const line = (pts) => "M" + pts.map((q) => trickPx(q[0]) + " " + trickPx(q[1])).join("L");
+      const thick = [];
+      const thin = [];
+      const fine = [];
+      const rays = [];
+      const count = 11 + Math.floor(rnd() * 4);
+      const turn = rnd() * Math.PI * 2;
+      for (let i = 0; i < count; i++) {{
+        const a = turn + (i + (rnd() - 0.5) * 0.7) * 2 * Math.PI / count;
+        const len = L * (0.3 + 0.7 * Math.pow(rnd(), 0.6));
+        const steps = 5 + Math.floor(rnd() * 4);
+        let dir = a;
+        let x = Math.cos(a) * L * 0.006;
+        let y = Math.sin(a) * L * 0.006;
+        const pts = [[x, y]];
+        const dirs = [];
+        for (let k = 0; k < steps; k++) {{
+          dir += (rnd() - 0.5) * 0.42 + (a - dir) * 0.3;
+          const seg = len / steps * (0.65 + 0.7 * rnd());
+          // A small zigzag halfway along each piece.
+          const kink = (rnd() - 0.5) * seg * 0.16;
+          pts.push([x + Math.cos(dir) * seg * 0.5 - Math.sin(dir) * kink, y + Math.sin(dir) * seg * 0.5 + Math.cos(dir) * kink]);
+          x += Math.cos(dir) * seg;
+          y += Math.sin(dir) * seg;
+          pts.push([x, y]);
+          dirs.push(dir);
+        }}
+        const half = 2 * Math.ceil(steps / 2);
+        thick.push(line(pts.slice(0, half + 1)));
+        thin.push(line(pts.slice(half)));
+        rays.push(pts);
+        for (let b = 0; b < 2; b++) {{
+          if (rnd() > (b === 0 ? 0.6 : 0.22)) continue;
+          const k = 1 + Math.floor(rnd() * (steps - 2));
+          let bd = dirs[k] + (rnd() < 0.5 ? -1 : 1) * (0.35 + 0.5 * rnd());
+          let [bx, by] = pts[2 * k + 2];
+          const blen = len * (0.12 + 0.3 * rnd());
+          const branch = [[bx, by]];
+          for (let s = 0; s < 3; s++) {{
+            bd += (rnd() - 0.5) * 0.5;
+            bx += Math.cos(bd) * blen / 3;
+            by += Math.sin(bd) * blen / 3;
+            branch.push([bx, by]);
+          }}
+          thin.push(line(branch));
+        }}
+      }}
+      // A ray's point at a distance from the middle (along its polyline).
+      const at = (pts, r) => {{
+        for (let k = 1; k < pts.length; k++) {{
+          const d0 = Math.hypot(pts[k - 1][0], pts[k - 1][1]);
+          const d1 = Math.hypot(pts[k][0], pts[k][1]);
+          if (d1 >= r) {{
+            const f = d1 > d0 ? (r - d0) / (d1 - d0) : 0;
+            return [pts[k - 1][0] + (pts[k][0] - pts[k - 1][0]) * f, pts[k - 1][1] + (pts[k][1] - pts[k - 1][1]) * f];
+          }}
+        }}
+        return null;
+      }};
+      const order = rays.slice().sort((p1, p2) => Math.atan2(p1[1][1], p1[1][0]) - Math.atan2(p2[1][1], p2[1][0]));
+      const rings = [[0.015, 1], [0.03, 0.97], [0.065, 0.85], [0.11, 0.6], [0.17, 0.3]];
+      for (const [share, chance] of rings) {{
+        const rr = Math.max(8 * u, L * share);
+        for (let i = 0; i < order.length; i++) {{
+          if (rnd() > chance) continue;
+          const q1 = at(order[i], rr * (0.85 + 0.3 * rnd()));
+          const q2 = at(order[(i + 1) % order.length], rr * (0.85 + 0.3 * rnd()));
+          if (!q1 || !q2) continue;
+          const bow = 0.88 + 0.24 * rnd();
+          fine.push(line([q1, [(q1[0] + q2[0]) / 2 * bow, (q1[1] + q2[1]) / 2 * bow], q2]));
+        }}
+      }}
+      for (let i = 0; i < 9; i++) {{
+        const a = rnd() * Math.PI * 2;
+        const r0 = L * 0.012 * rnd();
+        const r1 = r0 + L * (0.008 + 0.018 * rnd());
+        const b = a + (rnd() - 0.5) * 0.8;
+        fine.push(line([[Math.cos(a) * r0, Math.sin(a) * r0], [Math.cos(b) * r1, Math.sin(b) * r1]]));
+      }}
+      const id = "trickCrack" + (++trickMarkSeq);
+      const bruise = Math.max(16 * u, L * 0.07);
+      const paths = (widths) =>
+        "<path d='" + thick.join("") + "' stroke-width='" + trickPx(widths[0]) + "'/>" +
+        "<path d='" + thin.join("") + "' stroke-width='" + trickPx(widths[1]) + "'/>" +
+        "<path d='" + fine.join("") + "' stroke-width='" + trickPx(widths[2]) + "'/>";
+      return "<svg class='trick-crack' width='" + v.vw + "' height='" + v.vh + "'><defs><radialGradient id='" + id +
+        "'><stop offset='0' stop-color='#fff' stop-opacity='0.7'/><stop offset='0.45' stop-color='#eef4ff' " +
+        "stop-opacity='0.25'/><stop offset='1' stop-color='#fff' stop-opacity='0'/></radialGradient></defs>" +
+        "<g transform='translate(" + trickPx(p[0]) + " " + trickPx(p[1]) + ") rotate(" + v.rot + ")'>" +
+        "<circle r='" + trickPx(bruise) + "' fill='url(#" + id + ")'/>" +
+        "<g fill='none' stroke='rgba(0,0,0,0.6)' stroke-linejoin='round' stroke-linecap='round' transform='translate(" +
+        trickPx(1.1 * u) + " " + trickPx(1.3 * u) + ")'>" + paths([3.6 * u, 2.6 * u, 2.0 * u]) + "</g>" +
+        "<g fill='none' stroke='rgba(205,228,255,0.28)' stroke-linejoin='round' stroke-linecap='round'>" +
+        "<path d='" + thick.join("") + "' stroke-width='" + trickPx(5.5 * u) + "'/></g>" +
+        "<g fill='none' stroke='rgba(255,255,255,0.93)' stroke-linejoin='round' stroke-linecap='round'>" +
+        paths([2.3 * u, 1.45 * u, 1.1 * u]) + "</g>" +
+        "<circle r='" + trickPx(2.2 * u) + "' fill='#fff' fill-opacity='0.9'/></g></svg>";
+    }}
+
+    function trickCrackStart(rec, elapsedS) {{
+      // On the glass: whatever is on screen, even a video or nothing.
+      if (elapsedS >= rec.hold || !trickGlassEl) return;
+      const v = trickView();
+      const p = trickPoint(v, rec.x, rec.y);
+      const el = document.createElement("div");
+      el.className = "trick-mark";
+      el.innerHTML = trickCrackSvg(rec, v, p);
+      trickGlassEl.appendChild(el);
+      trickMarkPlace(trickCracks, TRICK_CRACK_MAX, el, null, rec, elapsedS);
+      if (elapsedS > 0.3) return;
+      // The hit: a short white flash at the point.
+      const size = v.w * (0.3 + 0.3 * Math.min(1, rec.size));
+      const flash = document.createElement("div");
+      flash.className = "trick-flash";
+      flash.style.left = trickPx(p[0] - size / 2) + "px";
+      flash.style.top = trickPx(p[1] - size / 2) + "px";
+      flash.style.width = trickPx(size) + "px";
+      flash.style.height = trickPx(size) + "px";
+      trickGlassEl.appendChild(flash);
+      const pop = flash.animate([
+        {{ opacity: 0, transform: "scale(0.4)" }},
+        {{ opacity: 1, transform: "scale(0.8)", offset: 0.15 }},
+        {{ opacity: 0, transform: "scale(1.15)" }},
+      ], {{ duration: 280, easing: "ease-out", fill: "forwards" }});
+      pop.onfinish = () => {{
+        if (flash.parentNode) flash.parentNode.removeChild(flash);
+      }};
+    }}
+
     function trickLeave(stage) {{
       // Another stage took the screen: this one's trick is over; it holds
       // where it is while it fades out.
@@ -4374,7 +5138,11 @@ def render_browser_html(
     }}
 
     function trickReset(stage) {{
-      // The stage is being cleared: straight again, no trick on it.
+      // The stage is being cleared: straight again, no trick and no paint
+      // on it.
+      for (let i = trickPaints.length - 1; i >= 0; i--) {{
+        if (trickPaints[i].stage === stage) trickMarkRemove(trickPaints, trickPaints[i]);
+      }}
       const on = stage.trick;
       if (!on) return;
       stage.trick = null;

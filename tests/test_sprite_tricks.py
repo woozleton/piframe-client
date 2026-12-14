@@ -1,6 +1,6 @@
-"""A scripted creature's tricks on the picture: the extractor keeps the good ones (a bad trick dropped alone, at most 8,
+"""A scripted creature's tricks on the picture: the extractor keeps the good ones (a bad trick dropped alone, at most 16,
 never on a creature that isn't scripted) and, unlike cues, leaves them on the entity the page gets: the page plays
-them, since it owns the picture. The status says so with `sprite_tricks: 1`."""
+them, since it owns the picture. The status says so with `sprite_tricks: 2` (every kind, not only the tilt)."""
 from __future__ import annotations
 
 import json
@@ -100,7 +100,7 @@ BAD_TRICKS = {
     "t_nan": (_good(t=float("nan")), "trick_t"),
     "t_inf": (_good(t=float("inf")), "trick_t"),
     "kind_missing": (_without("kind"), "trick_kind"),
-    "kind_unknown": (_good(kind="shake"), "trick_kind"),
+    "kind_unknown": (_good(kind="wobble"), "trick_kind"),
     "kind_number": (_good(kind=1), "trick_kind"),
     "kind_upper": (_good(kind="TILT"), "trick_kind"),
     "deg_missing": (_without("deg"), "trick_deg"),
@@ -144,10 +144,10 @@ def test_tricks_that_are_not_a_list_leave_the_creature_without_tricks(tricks, ca
     assert "reason=tricks_not_list" in capsys.readouterr().out
 
 
-def test_only_the_first_8_tricks_are_kept(capsys):
-    tricks = [_good(t=T + 10 * i) for i in range(11)]
+def test_only_the_first_16_tricks_are_kept(capsys):
+    tricks = [_good(t=T + 10 * i) for i in range(19)]
     entity = _extract(_entity(tricks))
-    assert [tr["t"] for tr in entity["tricks"]] == [T + 10 * i for i in range(8)]
+    assert [tr["t"] for tr in entity["tricks"]] == [T + 10 * i for i in range(16)]
     assert "reason=tricks_too_many" in capsys.readouterr().out
 
 
@@ -194,8 +194,139 @@ def test_tricks_reach_the_page_and_never_the_sound_player():
 
 
 def test_the_status_says_this_frame_plays_tricks():
-    assert piframe_client.SPRITE_TRICKS == 1
+    assert piframe_client.SPRITE_TRICKS == 2
     source = Path(piframe_client.__file__).read_text(encoding="utf-8")
     assert '"sprite_tricks": SPRITE_TRICKS,' in source
     # Beside sprite_sound.
     assert source.index('"sprite_sound": SPRITE_SOUND') < source.index('"sprite_tricks": SPRITE_TRICKS')
+
+
+# Version 2: shake, drop, suck, paint and crack beside the tilt.
+
+V2_GOOD = {
+    "shake": {"t": T + 6, "kind": "shake", "amount": 1.5, "hold": 0.8},
+    "drop": {"t": T + 6, "kind": "drop", "hold": 5},
+    "suck": {"t": T + 6, "kind": "suck", "x": 0.25, "y": 0.75, "hold": 4},
+    "paint": {"t": T + 6, "kind": "paint", "x": 0.5, "y": 0.4, "color": "#E03A2F", "size": 0.5, "hold": 300},
+    "crack": {"t": T + 6, "kind": "crack", "x": 0.6, "y": 0.3, "size": 1.2, "hold": 600},
+}
+
+V2_KEPT = {
+    "shake": {"t": T + 6, "kind": "shake", "amount": 1.5, "hold": 0.8},
+    "drop": {"t": T + 6, "kind": "drop", "hold": 5.0},
+    "suck": {"t": T + 6, "kind": "suck", "x": 0.25, "y": 0.75, "hold": 4.0},
+    "paint": {"t": T + 6, "kind": "paint", "x": 0.5, "y": 0.4, "color": "#e03a2f", "size": 0.5, "hold": 300.0},
+    "crack": {"t": T + 6, "kind": "crack", "x": 0.6, "y": 0.3, "size": 1.2, "hold": 600.0},
+}
+
+
+_DROP = object()  # a key to leave out
+
+
+def _v2(kind, **change):
+    trick = dict(V2_GOOD[kind])
+    for key, value in change.items():
+        if value is _DROP:
+            del trick[key]
+        else:
+            trick[key] = value
+    return trick
+
+
+@pytest.mark.parametrize("kind", sorted(V2_GOOD))
+def test_each_new_kind_is_kept_with_only_its_own_fields(kind):
+    trick = _v2(kind, deg=8, extra="x")
+    entity = _extract(_entity([trick]))
+    assert entity["tricks"] == [V2_KEPT[kind]]
+
+
+@pytest.mark.parametrize(("kind", "size"), [("paint", 0.35), ("crack", 0.6)])
+def test_a_mark_without_a_size_takes_the_default(kind, size):
+    entity = _extract(_entity([_v2(kind, size=_DROP)]))
+    assert entity["tricks"][0]["size"] == size
+
+
+V2_EDGES = [
+    ("shake", "amount", 0.2), ("shake", "amount", 4), ("shake", "hold", 0.2), ("shake", "hold", 10),
+    ("drop", "hold", 1), ("drop", "hold", 120),
+    ("suck", "x", 0), ("suck", "x", 1), ("suck", "y", 0), ("suck", "y", 1), ("suck", "hold", 1), ("suck", "hold", 120),
+    ("paint", "size", 0.1), ("paint", "size", 1), ("paint", "hold", 1), ("paint", "hold", 600),
+    ("paint", "color", "#000000"), ("paint", "color", "#ffffff"),
+    ("crack", "size", 0.2), ("crack", "size", 1.5), ("crack", "hold", 1), ("crack", "hold", 600),
+    ("crack", "x", 0), ("crack", "y", 1),
+]
+
+
+@pytest.mark.parametrize(("kind", "key", "value"), V2_EDGES)
+def test_the_edges_of_each_new_field_are_kept(kind, key, value):
+    entity = _extract(_entity([_v2(kind, **{key: value})]))
+    assert entity["tricks"][0][key] == value
+
+
+V2_BAD = {
+    "shake_amount_missing": (_v2("shake", amount=_DROP), "trick_amount"),
+    "shake_amount_small": (_v2("shake", amount=0.1), "trick_amount"),
+    "shake_amount_big": (_v2("shake", amount=4.5), "trick_amount"),
+    "shake_amount_text": (_v2("shake", amount="1"), "trick_amount"),
+    "shake_amount_bool": (_v2("shake", amount=True), "trick_amount"),
+    "shake_hold_short": (_v2("shake", hold=0.1), "trick_hold"),
+    "shake_hold_long": (_v2("shake", hold=10.5), "trick_hold"),
+    "drop_hold_missing": (_v2("drop", hold=_DROP), "trick_hold"),
+    "drop_hold_short": (_v2("drop", hold=0.5), "trick_hold"),
+    "drop_hold_long": (_v2("drop", hold=121), "trick_hold"),
+    "suck_x_missing": (_v2("suck", x=_DROP), "trick_x"),
+    "suck_x_negative": (_v2("suck", x=-0.01), "trick_x"),
+    "suck_y_big": (_v2("suck", y=1.01), "trick_y"),
+    "suck_y_nan": (_v2("suck", y=float("nan")), "trick_y"),
+    "suck_hold_long": (_v2("suck", hold=121), "trick_hold"),
+    "paint_color_missing": (_v2("paint", color=_DROP), "trick_color"),
+    "paint_color_short": (_v2("paint", color="#fff"), "trick_color"),
+    "paint_color_name": (_v2("paint", color="red"), "trick_color"),
+    "paint_color_no_hash": (_v2("paint", color="e03a2f"), "trick_color"),
+    "paint_color_not_hex": (_v2("paint", color="#e03a2g"), "trick_color"),
+    "paint_color_newline": (_v2("paint", color="#e03a2f\n"), "trick_color"),
+    "paint_color_number": (_v2("paint", color=0xE03A2F), "trick_color"),
+    "paint_size_small": (_v2("paint", size=0.05), "trick_size"),
+    "paint_size_big": (_v2("paint", size=1.1), "trick_size"),
+    "paint_size_null": (_v2("paint", size=None), "trick_size"),
+    "paint_hold_long": (_v2("paint", hold=601), "trick_hold"),
+    "paint_x_text": (_v2("paint", x="0.5"), "trick_x"),
+    "crack_size_small": (_v2("crack", size=0.1), "trick_size"),
+    "crack_size_big": (_v2("crack", size=1.6), "trick_size"),
+    "crack_size_text": (_v2("crack", size="1"), "trick_size"),
+    "crack_hold_short": (_v2("crack", hold=0.9), "trick_hold"),
+    "crack_hold_long": (_v2("crack", hold=600.5), "trick_hold"),
+    "crack_y_missing": (_v2("crack", y=_DROP), "trick_y"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(V2_BAD))
+def test_a_bad_new_trick_is_dropped_alone(name, capsys):
+    bad, reason = V2_BAD[name]
+    tricks = [V2_GOOD["crack"], bad, V2_GOOD["paint"], _good(t=T + 50)]
+    entity = _extract(_entity(tricks))
+    assert entity is not None and entity["id"] == "elf"
+    assert entity["tricks"] == [V2_KEPT["crack"], V2_KEPT["paint"],
+                                {"t": T + 50, "kind": "tilt", "deg": 8.0, "hold": 20.0}]
+    out = capsys.readouterr().out
+    assert "sprite_trick_invalid" in out and f"reason={reason}" in out and "trick=1" in out
+
+
+def test_sixteen_of_every_kind_reach_the_page_in_order():
+    kinds = sorted(V2_GOOD) + ["tilt"]
+    tricks = []
+    for i in range(16):
+        kind = kinds[i % len(kinds)]
+        trick = _good(t=T + i) if kind == "tilt" else _v2(kind, t=T + i)
+        tricks.append(trick)
+    calls = []
+    client = SimpleNamespace(
+        _extract_sprite_show=PiFrameClient._extract_sprite_show,
+        renderer=SimpleNamespace(set_sprite=calls.append),
+        sprite_sound=SimpleNamespace(update=lambda cues, latency_ms: None),
+    )
+    PiFrameClient._handle_sprite_show(client, {}, _show([_entity(tricks)]))
+    (page,) = calls
+    sent = page["entities"][0]["tricks"]
+    assert [tr["t"] for tr in sent] == [T + i for i in range(16)]
+    assert [tr["kind"] for tr in sent] == [kinds[i % len(kinds)] for i in range(16)]

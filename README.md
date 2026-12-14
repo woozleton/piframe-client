@@ -558,53 +558,72 @@ screen the creature is on at that moment; a frame plays every cue it gets:
   so
 
 **Tricks.** A scripted entity may also carry `tricks`, mischief it does to
-the picture this frame shows. The only kind is `tilt`: the picture (with
-its blurred backdrop, as one thing) is knocked crooked about the middle of
-its top edge, like a framed picture hanging from one nail, stays crooked
-for `hold` seconds and swings back. The manager puts a trick only in the
-copy of the entity for the screen the creature is on at that moment:
+the picture this frame shows. There are two families. **Picture tricks**
+move the picture itself (with its blurred backdrop, as one thing): one at a
+time, a new one replacing the one on and starting from where the picture
+is. **Marks** are put on something (paint on the picture, a crack on the
+screen's glass), and several can be on at once. The manager puts a trick
+only in the copy of the entity for the screen the creature is on at that
+moment:
 
 ```json
-"tricks": [ { "t": 1785300006.0, "kind": "tilt", "deg": 6, "hold": 20 } ]
+"tricks": [
+  { "t": 1785300006.0, "kind": "tilt", "deg": 6, "hold": 20 },
+  { "t": 1785300009.0, "kind": "paint", "x": 0.4, "y": 0.35, "color": "#d8262a", "hold": 120 },
+  { "t": 1785300012.0, "kind": "crack", "x": 0.6, "y": 0.3, "size": 0.8, "hold": 300 }
+]
 ```
 
-- `t` is on the same clock as the beats' `t0` / `t1`; `deg` is how far the
-  picture ends up turned (more than 0 is clockwise, -15 to 15, never 0);
-  `hold` is the seconds it stays crooked counted from `t` (1 to 120)
-- 0 to 8 of them (`SPRITE_TRICKS_MAX`): past that only the first 8. A bad
-  trick (no finite `t`, a `kind` other than `tilt`, `deg` or `hold` not a
-  number or out of range, `deg` 0) is dropped alone, never the entity
-  (`sprite_trick_invalid`: `trick_not_object`, `trick_t`, `trick_kind`,
-  `trick_deg`, `trick_hold`, `tricks_not_list`, `tricks_too_many`). A
-  creature that is not scripted has no tricks
+| kind | fields | what it does |
+| --- | --- | --- |
+| `tilt` | `deg` (-15 to 15, never 0), `hold` (1 to 120) | picture trick: knocked crooked about the middle of its top edge, like a framed picture on one nail; at `t` it swings to `deg` (more than 0 is clockwise) in about half a second, a little past and back; it stays until `t + hold`, then swings back to straight in 1.5 s, past straight and back, smaller each time |
+| `shake` | `amount` (0.2 to 4), `hold` (0.2 to 10) | picture trick: a hard knock; it jolts sideways (at most `amount` percent of the screen's width) and a little up and down, dying away to rest exactly straight at `t + hold` |
+| `drop` | `hold` (1 to 120) | picture trick: it comes off its nail and falls straight down out of the screen (about 0.6 s, speeding up; the page's dark background shows), stays gone until `t + hold`, then is drawn back up into place (about 1 s, one small settle) |
+| `suck` | `x`, `y`, `hold` (1 to 120) | picture trick: it is pulled into the point, narrowing toward it, stretching and shrinking into it with a slight twist (about 0.8 s, slow then fast), stays gone until `t + hold`, then bursts back out of the point (about 0.5 s, a little too big, then to rest) |
+| `paint` | `x`, `y`, `color` (`#rrggbb`), `size` (0.1 to 1, 0.35 when left out), `hold` (1 to 600) | mark on the picture: a splat of thick wet paint, its blobby middle `size` screen-widths across, fingers and drops flung round it, drips that run down for about 4 s; it moves with a picture trick, sits under the creatures and goes when what is on screen changes; up to 8 at once (a ninth takes the oldest's place) |
+| `crack` | `x`, `y`, `size` (0.2 to 1.5, 0.6 when left out), `hold` (1 to 600) | mark on the glass: a short white flash, then a dozen long jagged cracks reaching about `size` screen-widths out, with branches and a tight web round the point, bright lines with a dark twin beside each so they show on any picture; above everything the page draws (the creatures, the banners, the OSD), it does not move with the picture, shows over a video too and stays when what is on screen changes; up to 6 at once (a seventh takes the oldest's place) |
+
+- `t` is on the same clock as the beats' `t0` / `t1`; `x` and `y` are
+  shares of the screen as the viewer sees it (0 to 1, from its left and top
+  edges), and "down" is the viewer's down, whatever the mount's rotation
+- 0 to 16 of them (`SPRITE_TRICKS_MAX`): past that only the first 16. A bad
+  trick (no finite `t`, an unknown `kind`, a field of its kind missing, not
+  a number or out of range, a `color` that is not `#rrggbb`) is dropped
+  alone, never the entity (`sprite_trick_invalid`: `trick_not_object`,
+  `trick_t`, `trick_kind`, `trick_deg`, `trick_amount`, `trick_x`,
+  `trick_y`, `trick_color`, `trick_size`, `trick_hold`, `tricks_not_list`,
+  `tricks_too_many`). Only the kind's own fields are passed on (`color`
+  lowercase). A creature that is not scripted has no tricks
 - unlike cues, tricks stay on the cast the page reads: the page plays them,
   since it owns the picture
-- at `t` the picture swings to `deg` in about half a second, a little past
-  it and back; it stays there until `t + hold`, then swings back to
-  straight in 1.5 s, past straight and back, smaller each time. The turn is
-  in the picture's own upright (on a screen whose content is turned for its
-  mount, "top" is the top the viewer sees), and the corners it uncovers
-  show the page's black background. The creatures, a flyover's banner, the
-  status banner and the OSD do not turn
-- only a still picture (a moving picture counts): when a video, a page or
-  nothing is on screen at `t` the trick is skipped, never started late. A
-  trick whose `t` is more than 0.5 s past when its cast is read is skipped
-- when what is on screen changes (the next slide, a video, a stop) the
-  trick is over: the new content is straight, with no swing (the outgoing
-  picture fades out as it was)
-- a tilt that has started runs its whole `hold` even after the creature
-  has left the cast (he runs off and the picture stays crooked); one not
-  started is dropped when a cast arrives without it or its creature, when
-  its creature's `until` passes first, or on `sprite_stop`
+- a mark lasts until `t + hold`, then fades in about a second. Its shape
+  comes from its own numbers (the entity id, `t`, `x`, `y`), so the same
+  trick always looks the same
+- only a still picture (a moving picture counts), for every kind but the
+  crack: when a video, a page or nothing is on screen at `t` the trick is
+  skipped, never started late. A trick whose `t` is more than 0.5 s past
+  when its cast is read is skipped
+- when what is on screen changes (the next slide, a video, a stop) a
+  picture trick is over and the paint goes: the new content is straight and
+  clean, with no swing (the outgoing picture fades out as it was, paint and
+  all). A crack stays
+- a trick that has started runs its whole `hold` even after the creature
+  has left the cast (he runs off and the picture stays crooked, the paint
+  wet, the glass cracked); one not started is dropped when a cast arrives
+  without it or its creature, when its creature's `until` passes first, or
+  on `sprite_stop`
 - a trick is (entity id, `t`, `kind`): the same show arriving again never
-  starts it twice. One at a time: a new tilt replaces the one on, swinging
-  from where the picture is
-- the page turns the active stage (the box holding the backdrop and the
-  picture) with one Web Animation of its `transform`, run by the
-  compositor; nothing runs per frame in script, and no timer runs unless a
-  trick is waiting
-- the status reports `"sprite_tricks": 1`; the manager sends tricks only to
-  a frame that says so
+  starts it twice
+- layers: a picture trick moves the active stage (the box holding the
+  backdrop and the picture) with one Web Animation of its `transform`, run
+  by the compositor; paint is drawn in a layer inside that box; cracks on a
+  layer of their own above everything else. Marks are inline SVG made by
+  the page (a few paths each; nothing fetched), and only a mark's landing,
+  its drips and its fade animate. Nothing runs per frame in script, and no
+  timer runs unless a trick is waiting or a mark is on screen
+- the status reports `"sprite_tricks": 2` (every kind above; 1 meant
+  `tilt` only); the manager sends tricks only to a frame that says so, and
+  only the kinds it says it plays
 
 maps it with `scaleX = viewportWidth / window.w`,
 `scaleY = viewportHeight / window.h`, moves the element with
@@ -615,7 +634,7 @@ not intersect this screen's window.
 touches no playback state at all - `playback_state`, the current video /
 slideshow and both clock-sync descriptors are left alone, so a slideshow
 keeps flipping underneath and the manager's schedule / companion guards
-see no change (a scripted creature's tilt turns the picture on screen
+see no change (a scripted creature's tricks move the picture on screen
 but changes no playback state either). The overlay also survives content changes and re-renders:
 it lives in a file of its own (the state file's `sprite_seq` names its
 version), outside the renderer's re-render signature. Only `sprite_stop` clears it. A

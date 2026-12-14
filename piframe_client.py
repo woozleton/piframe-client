@@ -18,6 +18,7 @@ import math
 import os
 import posixpath
 import random
+import re
 import shlex
 import shutil
 import signal
@@ -31,7 +32,7 @@ from collections import deque
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 import websocket
@@ -307,18 +308,34 @@ SPRITE_CUE_MAX_GAIN = 2.0
 # frame that says so.
 SPRITE_SOUND = 1
 # A scripted creature's `tricks`: timed mischief the PAGE plays on the
-# picture it shows (a `tilt` knocks it crooked about the middle of its top
-# edge for `hold` seconds). At most this many per entity (the first ones),
-# `deg` within +-SPRITE_TRICK_MAX_DEG and never 0, `hold` within
-# SPRITE_TRICK_MIN_HOLD_S..SPRITE_TRICK_MAX_HOLD_S.
-SPRITE_TRICKS_MAX = 8
-SPRITE_TRICK_KINDS = ("tilt",)
+# picture it shows. Picture tricks move the picture (`tilt` knocks it
+# crooked about the middle of its top edge, `shake` jolts it, `drop` lets it
+# fall off its nail, `suck` pulls it into a point); marks are put on it
+# (`paint`, a splat on the picture) or on the screen's glass (`crack`). At
+# most this many per entity (the first ones). `deg` within
+# +-SPRITE_TRICK_MAX_DEG and never 0; each kind's `hold` within its own
+# range (SPRITE_TRICK_HOLD_S); `x` / `y` shares of the screen as the viewer
+# sees it.
+SPRITE_TRICKS_MAX = 16
+SPRITE_TRICK_KINDS = ("tilt", "shake", "drop", "suck", "paint", "crack")
 SPRITE_TRICK_MAX_DEG = 15.0
 SPRITE_TRICK_MIN_HOLD_S = 1.0
 SPRITE_TRICK_MAX_HOLD_S = 120.0
-# Reported in the status: this frame plays a scripted creature's tricks.
-# The manager sends tricks only to a frame that says so.
-SPRITE_TRICKS = 1
+SPRITE_TRICK_HOLD_S = {
+    "tilt": (SPRITE_TRICK_MIN_HOLD_S, SPRITE_TRICK_MAX_HOLD_S),
+    "shake": (0.2, 10.0),
+    "drop": (1.0, 120.0),
+    "suck": (1.0, 120.0),
+    "paint": (1.0, 600.0),
+    "crack": (1.0, 600.0),
+}
+SPRITE_TRICK_SHAKE_AMOUNT = (0.2, 4.0)
+# (min, max, default when left out) of a mark's `size`, in screen widths.
+SPRITE_TRICK_SIZE = {"paint": (0.1, 1.0, 0.35), "crack": (0.2, 1.5, 0.6)}
+# Reported in the status: this frame plays a scripted creature's tricks,
+# every kind above (1 meant `tilt` only). The manager sends tricks only to a
+# frame that says so.
+SPRITE_TRICKS = 2
 # The cue player (SpriteSound). Each sound is its own `paplay`, started this
 # long before its moment: what `paplay` takes from start to sound with the
 # sink awake (measured on a frame: a 0.10 s file runs 0.227 s start to exit).
@@ -4713,16 +4730,19 @@ class PiFrameClient:
 
     @staticmethod
     def _extract_sprite_tricks(entity_id: str, raw: Any) -> List[Dict[str, Any]]:
-        """Return a scripted creature's tricks, [{t, kind, deg, hold}].
+        """Return a scripted creature's tricks, [{t, kind, ...its fields}].
 
         Each trick is {t: epoch seconds on the segments' clock, kind: one of
-        SPRITE_TRICK_KINDS ("tilt"), deg: how far the picture ends up
-        turned, clockwise when more than 0, within +-SPRITE_TRICK_MAX_DEG
-        and never 0, hold: seconds it stays crooked from t, within
-        SPRITE_TRICK_MIN_HOLD_S..SPRITE_TRICK_MAX_HOLD_S}. A bad trick is
-        dropped alone (`sprite_trick_invalid`), never the entity; past
-        SPRITE_TRICKS_MAX only the first ones are kept; other keys are not
-        passed on."""
+        SPRITE_TRICK_KINDS, hold: seconds from t, within the kind's
+        SPRITE_TRICK_HOLD_S range} plus its kind's own fields: `tilt` deg
+        (clockwise when more than 0, within +-SPRITE_TRICK_MAX_DEG, never
+        0); `shake` amount (percent of the screen's width, within
+        SPRITE_TRICK_SHAKE_AMOUNT); `suck` x, y; `paint` x, y, color
+        ("#rrggbb", passed on lowercase), size; `crack` x, y, size. x and y
+        are shares of the screen (0 to 1); a left-out size takes its kind's
+        default from SPRITE_TRICK_SIZE. A bad trick is dropped alone
+        (`sprite_trick_invalid`), never the entity; past SPRITE_TRICKS_MAX
+        only the first ones are kept; other keys are not passed on."""
         if raw is None:
             return []
         if not isinstance(raw, list):
@@ -4733,27 +4753,60 @@ class PiFrameClient:
             raw = raw[:SPRITE_TRICKS_MAX]
         tricks: List[Dict[str, Any]] = []
         for k, trick in enumerate(raw):
-            reason = None
-            if not isinstance(trick, dict):
-                reason = "trick_not_object"
-            else:
-                t = _finite_number(trick.get("t"))
-                kind = trick.get("kind")
-                deg = _finite_number(trick.get("deg"))
-                hold = _finite_number(trick.get("hold"))
-                if t is None:
-                    reason = "trick_t"
-                elif not isinstance(kind, str) or kind not in SPRITE_TRICK_KINDS:
-                    reason = "trick_kind"
-                elif deg is None or deg == 0 or abs(deg) > SPRITE_TRICK_MAX_DEG:
-                    reason = "trick_deg"
-                elif hold is None or not SPRITE_TRICK_MIN_HOLD_S <= hold <= SPRITE_TRICK_MAX_HOLD_S:
-                    reason = "trick_hold"
+            reason = "trick_not_object"
+            kept = None
+            if isinstance(trick, dict):
+                reason, kept = PiFrameClient._check_sprite_trick(trick)
             if reason is not None:
                 _log("sprite_trick_invalid", id=entity_id, trick=k, reason=reason)
                 continue
-            tricks.append({"t": t, "kind": kind, "deg": deg, "hold": hold})
+            tricks.append(kept)
         return tricks
+
+    @staticmethod
+    def _check_sprite_trick(trick: Dict[str, Any]) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """Return (None, the trick as passed on) or (the reason it is bad, None)."""
+        t = _finite_number(trick.get("t"))
+        kind = trick.get("kind")
+        if t is None:
+            return "trick_t", None
+        if not isinstance(kind, str) or kind not in SPRITE_TRICK_KINDS:
+            return "trick_kind", None
+        out: Dict[str, Any] = {"t": t, "kind": kind}
+        if kind == "tilt":
+            deg = _finite_number(trick.get("deg"))
+            if deg is None or deg == 0 or abs(deg) > SPRITE_TRICK_MAX_DEG:
+                return "trick_deg", None
+            out["deg"] = deg
+        elif kind == "shake":
+            amount = _finite_number(trick.get("amount"))
+            low, high = SPRITE_TRICK_SHAKE_AMOUNT
+            if amount is None or not low <= amount <= high:
+                return "trick_amount", None
+            out["amount"] = amount
+        if kind in ("suck", "paint", "crack"):
+            for axis in ("x", "y"):
+                value = _finite_number(trick.get(axis))
+                if value is None or not 0.0 <= value <= 1.0:
+                    return "trick_" + axis, None
+                out[axis] = value
+        if kind == "paint":
+            color = trick.get("color")
+            if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+                return "trick_color", None
+            out["color"] = color.lower()
+        if kind in SPRITE_TRICK_SIZE:
+            low, high, default = SPRITE_TRICK_SIZE[kind]
+            size = _finite_number(trick["size"]) if "size" in trick else default
+            if size is None or not low <= size <= high:
+                return "trick_size", None
+            out["size"] = size
+        hold = _finite_number(trick.get("hold"))
+        low, high = SPRITE_TRICK_HOLD_S[kind]
+        if hold is None or not low <= hold <= high:
+            return "trick_hold", None
+        out["hold"] = hold
+        return None, out
 
     @classmethod
     def _extract_sprite_show(cls, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
