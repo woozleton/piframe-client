@@ -4283,7 +4283,7 @@ def render_browser_html(
          fading) and gives way to its `look`: "black", "bars" (an old
          television's color test card, a faint bright band drifting down
          it) or "static" (snow: one small seeded noise tile, made once,
-         tiled on a layer that jumps between offsets 14 times a second on
+         tiled on a layer that jumps between offsets 60 times a second on
          the compositor, a faint band drifting). One sheet above the
          stages (their paint, a video, the visualizer) and below the
          creatures, the flyovers' banner and card and the glass. It stays
@@ -4388,8 +4388,11 @@ def render_browser_html(
     // The snow's noise tile (a data URL), made once on first use.
     let trickSnowTile = null;
     const TRICK_SNOW_TILE = 256;
-    const TRICK_SNOW_JUMPS = 16;
-    const TRICK_SNOW_HZ = 14;
+    // A new place every frame of a 60 Hz screen, as a tube's snow is new
+    // every field (at 14 a second it read as choppy); the round of jumps
+    // repeats every second and a half.
+    const TRICK_SNOW_JUMPS = 90;
+    const TRICK_SNOW_HZ = 60;
     const TRICK_SIGNAL_BLINK_MS = 560;
     // The blinks as the signal goes (opacity of the sheet): out, back,
     // out longer, back dimmer, then the last one fading out. Coming back
