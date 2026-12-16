@@ -521,11 +521,23 @@ sneaks to the middle, waves and leaps off):
   cell is `floor((t - t0) * fps)` counted from the beat's own start: round
   and round (`mod`) when `loop`, else played once and held on the last
   (`seq` read the same way when there is one)
-- every beat's picture is asked for and decoded the moment the cast is
-  read, so each beat's first cell is on time (the manager sends the show
-  at least 5 s ahead); a picture that fails to load hides only its own
-  beats (Chromium keeps a failed load for as long as the page runs, so it
-  is not asked for again)
+- the beats' pictures load ONE AT A TIME in the order the beats first
+  show them (by that beat's `t0`, the first beat's first), from the moment
+  the cast is read, each once the one before it is in; its decode runs
+  while the next one loads. Asked for all at once they shared the link,
+  the first beat's picture came in no sooner than the last one's, and
+  Chromium painted a sheet still arriving down to the rows it had (the
+  creature in pieces). The manager sends the show at least 5 s ahead, and
+  longer when its pictures are big
+- a beat is drawn with its own picture only once that picture is decoded.
+  Until then the box keeps the picture it last showed (the cell it was on,
+  at that picture's own size), centered where the beat puts the creature
+  and facing the beat's way, and switches the moment its own is decoded
+  (the cell counted from the beat's own `t0` as ever). With none drawn yet
+  nothing shows. So a late picture costs a frozen pose, never a blank or
+  torn frame
+- a picture that fails to load hides only its own beats (Chromium keeps a
+  failed load for as long as the page runs, so it is not asked for again)
 - the status reports `"sprite_script": 1`; the manager sends a scripted
   creature only to a frame that says so
 

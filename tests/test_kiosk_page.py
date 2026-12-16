@@ -792,6 +792,113 @@ report(look("card"));
     assert out == [{"y": 490, "opacity": "", "shown": True}]
 
 
+# ---------------------------------------------------------------- A scripted creature's pictures
+#
+# A world the size of the window (a world unit is a pixel). The elf walks on a
+# sheet of 2 x 2 cells (base + 1 to + 3), talks on a still, mirrored (+ 3 to
+# + 5), and runs off on a sheet (+ 5 to + 7).
+SCRIPT = SPRITES + r"""
+const pic = (name, w, h, anim) => Object.assign({kind: "image", src: "file:///m/" + name + ".png", w, h},
+  anim ? {anim} : {});
+const walk = pic("walk", 100, 200, {frames: 4, fps: 2, cols: 2});
+const talk = pic("talk", 150, 240);
+const run = pic("run", 120, 200, {frames: 4, fps: 4});
+const hop = pic("hop", 80, 80);
+const beat = (t0, t1, x0, x1, sprite, flip) => ({t0: base + t0, t1: base + t1, from: [x0, 0.5], to: [x1, 0.5],
+  flip: !!flip, loop: true, sprite});
+const elf = {id: "elf", sprite: walk, until: base + 9, motion: {mode: "script", segments: [
+  beat(1, 3, 0.1, 0.3, walk), beat(3, 5, 0.3, 0.3, talk, true), beat(5, 7, 0.3, 0.9, run)]}};
+// Each picture the page keeps, in the order they load, and whether it has been asked for yet.
+const asked = () => Array.from(spriteScriptPics.entries()).map(([src, p]) => [src.slice(10, -4), p.img !== null]);
+const image = (p) => spriteScriptPics.get(p.src).img;
+const drawn = () => { const s = spriteSlotById.get("elf"); return !s ? null : {shown: s.visible === true,
+  picture: s.el.style.backgroundImage || "", w: s.el.style.width || "", h: s.el.style.height || "",
+  cell: s.el.style.backgroundPosition || "", at: s.el.style.transform || ""}; };
+"""
+
+
+def test_a_scripts_pictures_load_one_at_a_time_in_the_order_its_beats_show_them(tmp_path):
+    out = run_page(tmp_path, scenario(SCRIPT + """
+const imp = {id: "imp", sprite: hop, until: base + 9, motion: {mode: "script", segments: [beat(0.5, 1, 0.5, 0.5, hop)]}};
+await setState(cast(1, [elf, imp], 0));
+const seen = [asked()];
+await loadImage(image(hop), true);
+seen.push(asked());
+await loadImage(image(walk), true);
+seen.push(asked());
+await loadImage(image(talk), false);       // a failed one lets the next go
+seen.push(asked());
+// The same cast again: nothing asked twice.
+const sets = [walk, talk, run, hop].map((p) => image(p).srcSets);
+await setState(cast(2, [elf, imp], 0));
+seen.push([walk, talk, run, hop].map((p) => image(p).srcSets).join() === sets.join());
+// A cast without the imp lets his picture go.
+await setState(cast(3, [elf], 0));
+seen.push(asked());
+report(seen);
+"""))
+    # The imp's hop is shown first (base + 0.5), then the elf's walk, talk and run: one asked for at a time.
+    assert out == [[
+        [["hop", True], ["walk", False], ["talk", False], ["run", False]],
+        [["hop", True], ["walk", True], ["talk", False], ["run", False]],
+        [["hop", True], ["walk", True], ["talk", True], ["run", False]],
+        [["hop", True], ["walk", True], ["talk", True], ["run", True]],
+        True,
+        [["walk", True], ["talk", True], ["run", True]],
+    ]]
+
+
+def test_a_beat_whose_picture_is_late_keeps_the_last_good_cell_until_it_is_decoded(tmp_path):
+    out = run_page(tmp_path, scenario(SCRIPT + """
+await setState(cast(1, [elf], 0));
+const seen = [];
+await advance(1500); spriteFrame(); seen.push(["walk, not in yet", drawn()]);
+await loadImage(image(walk), true);
+spriteFrame(); seen.push(["walk", drawn()]);
+await advance(1400); spriteFrame(); seen.push(["walk, last cell", drawn()]);
+await advance(600); spriteFrame(); seen.push(["talk, late", drawn()]);
+await loadImage(image(talk), true);
+spriteFrame(); seen.push(["talk", drawn()]);
+await advance(2000); spriteFrame(); seen.push(["run, late", drawn()]);
+report(seen);
+"""))
+    hidden = {"shown": False, "picture": "", "w": "", "h": "", "cell": "", "at": ""}
+    walk = {"picture": 'url("file:///m/walk.png")', "w": "100.0px", "h": "200.0px"}
+    assert out == [[
+        # Nothing drawn yet and nothing decoded: nothing shows.
+        ["walk, not in yet", hidden],
+        # Center 0.15 x 1920 = 288, 540: the box 50 left and 100 up; tick 1 of 2 fps, the sheet's cell 1.
+        ["walk", dict(walk, shown=True, cell="-100.0px 0.0px", at="translate3d(238.0px,440.0px,0)")],
+        ["walk, last cell", dict(walk, shown=True, cell="-100.0px -200.0px", at="translate3d(506.8px,440.0px,0)")],
+        # The talk's still is not decoded: the walk's last cell, its own box, centered where the talk's box is
+        # (576, 540), facing the talk's way.
+        ["talk, late", dict(walk, shown=True, cell="-100.0px -200.0px",
+                            at="translate3d(526.0px,440.0px,0) scaleX(-1)")],
+        # The moment it is decoded: its own box and picture.
+        ["talk", {"shown": True, "picture": 'url("file:///m/talk.png")', "w": "150.0px", "h": "240.0px",
+                  "cell": "0px 0px", "at": "translate3d(501.0px,420.0px,0) scaleX(-1)"}],
+        # The run's sheet is still loading: the talk held, centered where the run's box is (864, 540), facing
+        # the run's way.
+        ["run, late", {"shown": True, "picture": 'url("file:///m/talk.png")', "w": "150.0px", "h": "240.0px",
+                       "cell": "0px 0px", "at": "translate3d(789.0px,420.0px,0)"}],
+    ]]
+
+
+def test_a_failed_picture_still_hides_its_own_beats_and_a_refused_decode_is_no_failure(tmp_path):
+    out = run_page(tmp_path, scenario(SCRIPT + """
+await setState(cast(1, [elf], 0));
+const seen = [];
+// The walk's decode refused for a passing reason: loaded, it is drawn all the same.
+const w = image(walk);
+w.complete = true; w.naturalWidth = 800; w.onload(); w._decode.reject(new Error("passing")); await flush();
+await advance(1500); spriteFrame(); seen.push(drawn().shown);
+await loadImage(image(talk), false);
+await advance(2000); spriteFrame(); seen.push(drawn().shown);
+report(seen);
+"""))
+    assert out == [[True, False]]
+
+
 # ---------------------------------------------------------------- Videos in a slideshow (video_mode)
 #
 # A ".mp4" name is a video, anything else a picture. The frame is not muted

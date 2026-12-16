@@ -3555,9 +3555,14 @@ def render_browser_html(
                      (frames for len without a seq)
 
        and the art is mirrored when the beat's flip is true. A beat's
-       picture swaps in on the creature's one box (boxKey). Every beat's
-       picture is asked for and decoded the moment the cast is read
-       (spriteScriptWarm); one that fails hides only its own beats.
+       picture swaps in on the creature's one box (boxKey). The pictures
+       load one at a time in the order the beats first show them, the
+       first beat's first, from the moment the cast is read
+       (spriteScriptWarm); one that fails hides only its own beats. A beat
+       whose picture is not decoded yet keeps the picture the box shows
+       (the last good cell, at its own size) where the beat puts the
+       creature, and switches the moment it is: a late picture never blanks
+       a creature once it has been drawn.
 
        (both are the ball path from scripts/mural/make_test_master.py, so
        sprite runs and pre-rendered masters describe the same motion.)
@@ -3642,8 +3647,8 @@ def render_browser_html(
        ================================================================ */
     const spriteLayer = document.getElementById("spriteLayer");
     const SPRITE_MAX_ENTITIES = 256;
-    // Pool slots: {{ el, id, visible, boxKey, frameIndex, isAnim, touched, z,
-    // bornMs, alpha, scriptBeat }}.
+    // Pool slots: {{ el, id, visible, boxKey, boxW, boxH, frameIndex, isAnim,
+    // touched, z, bornMs, alpha, scriptBeat }}.
     // id === null means the slot is free for the next new entity.
     const spriteSlots = [];
     // The slots by entity id and the free ones, so an entity finds its box
@@ -3773,45 +3778,103 @@ def render_browser_html(
       warm.src = box.src;
     }}
 
-    // A scripted creature's pictures by src: the Image asked for each (kept,
-    // so its decoded picture stays at hand while the cast lasts) and whether
-    // it failed. Chromium keeps a failed load for as long as the page runs,
-    // so asking again would never help: a failed picture stays failed until
-    // a cast without it lets it go, and hides only the beats that show it.
+    // A scripted creature's pictures by src, each {{ img, loaded, ready,
+    // failed }}: the Image asked for it (null until its turn; then kept, so
+    // its decoded picture stays at hand while the cast lasts), whether its
+    // file is in, whether it is decoded (a beat draws it only then) and
+    // whether it failed. Chromium keeps a failed load for as long as the
+    // page runs, so asking again would never help: a failed picture stays
+    // failed until a cast without it lets it go, and hides only the beats
+    // that show it.
     const spriteScriptPics = new Map();
+    // Their srcs in the order the beats first show them: the order they load.
+    let spriteScriptOrder = [];
 
     function spriteScriptWarm(cast) {{
-      // Run once per cast read from its file, never per frame: every beat's
-      // picture of every scripted creature is asked for and decoded at once
-      // (the manager sends the show at least 5 s ahead), so a beat's first
-      // cell is on screen on time. A cast without one asks for nothing and
-      // lets the last ones go.
-      const wanted = new Set();
+      // Run once per cast read from its file, never per frame: every
+      // scripted creature's pictures are put in the order its beats first
+      // show them (by that beat's t0, so the first beat's first), those no
+      // longer in the cast are let go, and they load ONE AT A TIME in that
+      // order (spriteScriptNext). Asked for all at once they shared the
+      // link, and the first beat's picture came in no sooner than the
+      // last one's. A cast without one asks for nothing and lets the last
+      // ones go.
+      const first = new Map();
       const list = cast && Array.isArray(cast.entities) ? cast.entities : [];
       for (let i = 0; i < list.length; i++) {{
         const motion = list[i] && list[i].motion;
         if (!motion || motion.mode !== "script" || !Array.isArray(motion.segments)) continue;
         for (let j = 0; j < motion.segments.length; j++) {{
-          const box = motion.segments[j] && motion.segments[j].sprite;
+          const seg = motion.segments[j];
+          const box = seg && seg.sprite;
           if (!box || typeof box.src !== "string" || !box.src) continue;
-          wanted.add(box.src);
-          if (spriteScriptPics.has(box.src)) continue;
-          const pic = {{ img: new Image(), failed: false }};
-          pic.img.onerror = () => {{ pic.failed = true; }};
-          pic.img.src = box.src;
-          if (typeof pic.img.decode === "function") {{
-            // A refused decode counts only when the picture really is
-            // broken (complete with no width), never for a passing reason.
-            pic.img.decode().catch(() => {{
-              if (pic.img.complete && pic.img.naturalWidth === 0) pic.failed = true;
-            }});
-          }}
-          spriteScriptPics.set(box.src, pic);
+          const t0 = spriteNum(seg.t0);
+          const at = isFinite(t0) ? t0 : Infinity;
+          if (!first.has(box.src) || at < first.get(box.src)) first.set(box.src, at);
         }}
       }}
       for (const src of spriteScriptPics.keys()) {{
-        if (!wanted.has(src)) spriteScriptPics.delete(src);
+        if (!first.has(src)) spriteScriptPics.delete(src);
       }}
+      spriteScriptOrder = Array.from(first.keys()).sort((a, b) => first.get(a) - first.get(b));
+      for (let i = 0; i < spriteScriptOrder.length; i++) {{
+        if (!spriteScriptPics.has(spriteScriptOrder[i])) {{
+          spriteScriptPics.set(spriteScriptOrder[i], {{ img: null, loaded: false, ready: false, failed: false }});
+        }}
+      }}
+      spriteScriptNext();
+    }}
+
+    function spriteScriptNext() {{
+      // Asks for the first picture in spriteScriptOrder not asked for yet,
+      // once every one before it is in (its file loaded, or failed): one
+      // picture on the link at a time, and each one's decode runs while
+      // the next one loads.
+      for (let i = 0; i < spriteScriptOrder.length; i++) {{
+        const pic = spriteScriptPics.get(spriteScriptOrder[i]);
+        if (!pic) continue;
+        if (pic.img === null) {{
+          spriteScriptAsk(spriteScriptOrder[i], pic);
+          return;
+        }}
+        if (!pic.loaded && !pic.failed) return;
+      }}
+    }}
+
+    function spriteScriptAsk(src, pic) {{
+      const img = new Image();
+      pic.img = img;
+      const canDecode = typeof img.decode === "function";
+      img.onload = () => {{
+        pic.loaded = true;
+        // Without a decode to wait for (or after one refused for a passing
+        // reason) a loaded picture is ready as it is.
+        if (!canDecode || pic.refused) pic.ready = true;
+        spriteScriptNext();
+      }};
+      img.onerror = () => {{
+        pic.failed = true;
+        spriteScriptNext();
+      }};
+      img.src = src;
+      if (canDecode) {{
+        // Ready once decoded, so the beat that switches to it draws it at
+        // once. A refused decode counts as a failure only when the picture
+        // really is broken (complete with no width), never for a passing
+        // reason: then it is ready all the same, as soon as it is loaded.
+        img.decode().then(() => {{ pic.ready = true; }}, () => {{
+          if (img.complete && img.naturalWidth === 0) pic.failed = true;
+          else if (pic.loaded) pic.ready = true;
+          else pic.refused = true;
+        }});
+      }}
+    }}
+
+    function spriteScriptReady(src) {{
+      // Whether a beat's picture is decoded and so can be drawn; one the
+      // cast never listed is drawn as it is.
+      const pic = spriteScriptPics.get(src);
+      return !pic || pic.ready === true;
     }}
 
     function spriteScriptBeat(slot, segs, t) {{
@@ -3876,6 +3939,10 @@ def render_browser_html(
         id: id,
         visible: null,
         boxKey: "",
+        // The box's size in pixels as its look was last written (boxKey):
+        // a scripted creature's late beat keeps it.
+        boxW: 0,
+        boxH: 0,
         frameIndex: -1,
         isAnim: false,
         touched: false,
@@ -3985,9 +4052,20 @@ def render_browser_html(
         spriteSetVisible(slot, false);
         return;
       }}
+      // A beat whose picture is not decoded yet HOLDS the look the box has
+      // (the picture the creature was last drawn with, its last cell, at
+      // its own size), carried where the beat puts it; with none yet,
+      // nothing.
+      const held = seg !== null && !spriteScriptReady(seg.sprite.src);
+      if (held && !slot.boxKey) {{
+        spriteSetVisible(slot, false);
+        return;
+      }}
       const box = seg ? seg.sprite : ent.sprite;
       const isImage = box.kind === "image";
-      spritePreload(box);
+      // A scripted creature's pictures load in their own order
+      // (spriteScriptWarm), never all at once here.
+      if (!seg) spritePreload(box);
       // Per-entity time: the shared, latency-compensated clock plus this
       // entity's phase offset. Missing / junk phase degrades to 0, which
       // simply puts the entity in step with an unphased one. A scripted
@@ -4059,8 +4137,15 @@ def render_browser_html(
       const scaleY = spriteViewportH / Number(sp.window.h);
       const boxW = spriteW * scaleX;
       const boxH = spriteH * scaleY;
-      const x = (worldX - Number(sp.window.x)) * scaleX;
-      const y = (worldY - Number(sp.window.y)) * scaleY;
+      let x = (worldX - Number(sp.window.x)) * scaleX;
+      let y = (worldY - Number(sp.window.y)) * scaleY;
+      // A held look keeps its own box, centered where the beat's box is.
+      const drawnW = held ? slot.boxW : boxW;
+      const drawnH = held ? slot.boxH : boxH;
+      if (held) {{
+        x += (boxW - drawnW) / 2;
+        y += (boxH - drawnH) / 2;
+      }}
       // Edge-churn guard: track and show the sprite from ONE SPRITE-WIDTH
       // outside the window, not from first pixel contact. All the state
       // flips (visibility, compositor layer promotion / re-clipping, the
@@ -4070,8 +4155,8 @@ def render_browser_html(
       // (the field-observed edge stutter). Beyond the margin the slot
       // hides and writes nothing, so rooms-away entities still cost zero.
       const near =
-        x + boxW > -boxW && x < spriteViewportW + boxW &&
-        y + boxH > -boxH && y < spriteViewportH + boxH;
+        x + drawnW > -drawnW && x < spriteViewportW + drawnW &&
+        y + drawnH > -drawnH && y < spriteViewportH + drawnH;
       if (!near) {{
         spriteSetVisible(slot, false);
         return;
@@ -4081,15 +4166,18 @@ def render_browser_html(
         spriteSetVisible(slot, false);
         return;
       }}
-      const anim = spriteAnimOf(box);
+      // Held: the look and its cell stay exactly as they are.
+      const anim = held ? null : spriteAnimOf(box);
       // Change detection covers kind + look as well as the box size, so a
       // mid-show circle <-> image switch, a swapped url or a strip whose
       // frame count changed repaints once.
       const boxKey =
         boxW.toFixed(1) + "x" + boxH.toFixed(1) + "|" + box.kind + "|" +
         (isImage ? box.src : box.color) + (anim ? "|a" + anim.frames + "c" + anim.cols : "");
-      if (boxKey !== slot.boxKey) {{
+      if (!held && boxKey !== slot.boxKey) {{
         slot.boxKey = boxKey;
+        slot.boxW = boxW;
+        slot.boxH = boxH;
         slot.el.style.width = boxW.toFixed(1) + "px";
         slot.el.style.height = boxH.toFixed(1) + "px";
         if (isImage) {{
